@@ -20,6 +20,7 @@
 #include <linux/user_namespace.h>
 
 #include "misc.h"
+#include "misc_layout.h"
 #include "misc_ksym.h"
 #include "userns.h"
 #include "ds_proc.h"
@@ -83,6 +84,21 @@ static int droid_lkm_userns_install(struct nsset *nsset, struct ns_common *ns)
 		return -EINVAL;
 
 	/*
+	 * Mirror userns_install() in kernel/user_namespace.c: cannot join with
+	 * shared fs_struct. Fail closed if fs_struct.users BTF layout is
+	 * unavailable, or if a confined target cannot enforce PFA_NO_NEW_PRIVS.
+	 */
+	{
+		struct fs_struct *fs = droid_lkm_misc_task_fs(current);
+
+		if (!droid_lkm_misc_fs_users_ok || !fs ||
+		    droid_lkm_misc_fs_users(fs) != 1)
+			return -EINVAL;
+	}
+	if (!u->privileged && !droid_lkm_misc_task_atomic_flags_ok)
+		return -EPERM;
+
+	/*
 	 * two gates, the way the pid namespace install does it: the caller has to hold
 	 * CAP_SYS_ADMIN where it stands and over the namespace it is entering. the first
 	 * keeps this consistent with unshare(), which refuses a creator that has euid 0 but
@@ -114,6 +130,9 @@ static int droid_lkm_userns_install(struct nsset *nsset, struct ns_common *ns)
 	 */
 	droid_lkm_misc_ks.commit_creds(cred);
 	nsset->cred = NULL;
+
+	if (!u->privileged)
+		(void)droid_lkm_misc_task_set_nnp(current);
 
 	return 0;
 }

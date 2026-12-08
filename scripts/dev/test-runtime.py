@@ -31,8 +31,11 @@ from typing import Callable, List, Optional, Tuple
 
 
 # AArch64 Linux syscall numbers (asm-generic/unistd.h; bionic omits SysV IPC / mq_*)
+NR_CHROOT = 51
+NR_CAPSET = 91
 NR_UNSHARE = 97
 NR_PRCTL = 167
+PR_GET_NO_NEW_PRIVS = 39
 NR_GETPID = 172
 NR_MQ_OPEN = 180
 NR_MQ_UNLINK = 181
@@ -67,6 +70,7 @@ GETVAL = 12
 
 SIGCHLD = int(signal.SIGCHLD)
 CLONE_NEWTIME = 0x00000080
+CLONE_FS = 0x00000200
 CLONE_THREAD = 0x00010000
 CLONE_NEWNS = 0x00020000
 CLONE_SYSVSEM = 0x00040000
@@ -1219,6 +1223,100 @@ def test_userns_lpe_guard() -> Tuple[str, str]:
                 pass
 
 
+def test_userns_chroot_guard() -> Tuple[str, str]:
+    """Verify Firefox-style confined userns chroot, forced NNP, cap-drop, and current_chrooted()."""
+    misc_status = Path("/proc/droid_lkm_misc/status")
+    if not misc_status.exists():
+        return "SKIP", "/proc/droid_lkm_misc/status not present"
+    try:
+        txt = misc_status.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return "SKIP", f"cannot read status: {exc}"
+    if not re.search(r"userns chroot\s+ready", txt):
+        return "SKIP", "userns chroot hook not active on loaded LKM"
+
+    class CapHeader(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int32)]
+
+    class CapData(ctypes.Structure):
+        _fields_ = [
+            ("effective", ctypes.c_uint32),
+            ("permitted", ctypes.c_uint32),
+            ("inheritable", ctypes.c_uint32),
+        ]
+
+    def drop_to_unpriv() -> Optional[str]:
+        if os.geteuid() == 0:
+            os.setgroups([])
+            os.setresgid(65534, 65534, 65534)
+            os.setresuid(65534, 65534, 65534)
+            sys_call(NR_PRCTL, 4, 1, 0, 0, 0)
+        if os.geteuid() == 0:
+            return "could not drop to unprivileged uid"
+        return None
+
+    def child_ok_and_nested() -> Tuple[str, str]:
+        skip = drop_to_unpriv()
+        if skip:
+            return "SKIP", skip
+        ret, err = sys_call(NR_UNSHARE, CLONE_NEWUSER)
+        if ret < 0:
+            return "FAIL", f"unshare(CLONE_NEWUSER) failed: errno={err}"
+        nnp, err = sys_call(NR_PRCTL, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)
+        if nnp != 1:
+            return "FAIL", f"confined fake userns did not force NO_NEW_PRIVS (got {nnp}, errno={err})"
+        ret, err = sys_call(NR_CHROOT, ctypes.c_char_p(b"/proc/self/fdinfo"))
+        if ret < 0:
+            return "FAIL", f"chroot(/proc/self/fdinfo) in confined userns failed: errno={err}"
+        if os.path.exists("/proc/uptime"):
+            return "FAIL", "chroot did not isolate root (/proc/uptime still reachable)"
+        ret2, err2 = sys_call(NR_UNSHARE, CLONE_NEWUSER)
+        if ret2 == 0 or err2 != errno.EPERM:
+            return "FAIL", f"chrooted unshare(CLONE_NEWUSER) expected EPERM, got ret={ret2} errno={err2}"
+        return "PASS", "confined chroot + NNP + current_chrooted guard ok"
+
+    def child_cap_drop() -> Tuple[str, str]:
+        skip = drop_to_unpriv()
+        if skip:
+            return "SKIP", skip
+        ret, err = sys_call(NR_UNSHARE, CLONE_NEWUSER)
+        if ret < 0:
+            return "FAIL", f"unshare(CLONE_NEWUSER) failed: errno={err}"
+        hdr = CapHeader(0x20080522, 0)
+        data = (CapData * 2)()
+        ret, err = sys_call(NR_CAPSET, ctypes.byref(hdr), ctypes.byref(data))
+        if ret < 0:
+            return "FAIL", f"capset(0) failed: errno={err}"
+        ret, err = sys_call(NR_CHROOT, ctypes.c_char_p(b"/proc/self/fdinfo"))
+        if ret == 0 or err != errno.EPERM:
+            return "FAIL", f"chroot after capset(0) expected EPERM, got ret={ret} errno={err}"
+        return "PASS", "cap_drop honored"
+
+    def child_clone_fs() -> Tuple[str, str]:
+        skip = drop_to_unpriv()
+        if skip:
+            return "SKIP", skip
+        ret, err = sys_call(NR_CLONE, CLONE_NEWUSER | CLONE_FS | SIGCHLD, 0, 0, 0, 0)
+        if ret == 0:
+            os._exit(0)
+        if ret > 0:
+            os.waitpid(ret, 0)
+            return "FAIL", "clone(CLONE_NEWUSER|CLONE_FS) unexpectedly succeeded"
+        if err != errno.EINVAL:
+            return "FAIL", f"clone(CLONE_NEWUSER|CLONE_FS) expected EINVAL, got errno={err}"
+        return "PASS", "clone(CLONE_NEWUSER|CLONE_FS) rejected EINVAL"
+
+    for label, fn in (
+        ("chroot+nnp+nested", child_ok_and_nested),
+        ("cap_drop", child_cap_drop),
+        ("clone_fs", child_clone_fs),
+    ):
+        st, detail = run_in_child(fn)
+        if st != "PASS":
+            return st, f"{label}: {detail}"
+    return "PASS", "confined userns chroot, forced NNP, capset(0) refusal, CLONE_FS & current_chrooted guards ok"
+
+
 def test_userns_object_leak_guard() -> Tuple[str, str]:
     """Verify 0 fake userns object leaks across all 7 child namespaces + pinned nsfs fds."""
     misc_status = Path("/proc/droid_lkm_misc/status")
@@ -1465,6 +1563,7 @@ def run_local_suite(include_bwrap: bool = False, include_stress: bool = False) -
         ("unpriv_ns_perm", test_unpriv_ns_perm),
         ("userns_state_machine", test_userns_state_machine),
         ("userns_lpe_guard", test_userns_lpe_guard),
+        ("userns_chroot_guard", test_userns_chroot_guard),
         ("devtmpfs_registered", test_devtmpfs_registered),
     ]
     if include_stress:

@@ -16,7 +16,7 @@ Android GKI 内核默认关闭 `CONFIG_USER_NS=n`，导致内核在编译期将�
 | 场景 | 是否支持 | 说明 |
 | :--- | :---: | :--- |
 | `bwrap --unshare-all` / 沙箱隔离 | **支持** | 写 `setgroups=deny` + 单条自映射 `uid_map`/`gid_map`，隔离 `user`/`pid`/`ipc`/`mnt`/`net`/`uts`/`cgroup`，挂载 `proc`/`tmpfs`/`ro-bind`，随后 `capset(0)` 丢弃权限。 |
-| Chromium / Electron userns 沙箱 | **支持** | 同上，创建单映射 userns + pidns + netns 后即丢弃能力并启用 seccomp。 |
+| Chromium / Electron / Firefox / Camoufox 沙箱 | **支持** | 支持单映射 userns + pidns/netns/seccomp，并支持 Firefox `SandboxChroot`（受控 `__arm64_sys_chroot` + 受限 userns 强制 `PFA_NO_NEW_PRIVS` + `current_chrooted()` 防逃逸门禁）。 |
 | Droidspaces `user-ns` 运行态检测与基础容器 | **支持** | 含 `/proc/<pid>/ns/user`、`NS_GET_USERNS`、`uid_map`/`gid_map`/`setgroups` 状态机、特权容器 `chown_common` 映射。 |
 | Rootless Podman / Buildah / 多 UID 发行版容器 | **不支持** | 依赖全内核 `make_kuid()`/`from_kuid()` 翻译与 `subuid` 65536 段多 UID 切换，`CONFIG_USER_NS=n` 下无法由 LKM 安全实现。 |
 | 面向恶意本地 App 的多租户安全沙箱 | **不支持** | 仅定位为单用户受控设备上的容器/沙箱兼容层；不能替代内核开启 `CONFIG_USER_NS=y`。 |
@@ -32,7 +32,7 @@ Android GKI 内核默认关闭 `CONFIG_USER_NS=n`，导致内核在编译期将�
 | `src/misc/userns/userns_core.c` | `struct droid_lkm_userns` 分配、全局列表（上限 `1024`）、`get`/`put` 引用计数、RCU + workqueue 异步销毁、模块驻留（`stay_resident`）与初始化编排。 |
 | `src/misc/userns/userns_lsm.c` | **首选** cred 生命周期记账：读取运行时 BTF 布局，经私有 `vmap` + `stop_machine()` 向 `security_hook_heads` 挂载 `cred_prepare` / `cred_free` / `cred_transfer`（5.10–6.6 有 BTF 时生效，6.12+ 或无 BTF 自动回退 `ds_hook`）。 |
 | `src/misc/userns/userns_cred.c` | `cred->user_ns` 切换、受限 userns 能力裁剪（剥离 `CAP_SETUID`/`CAP_SETGID`）、fail-closed 剥权、`unshare` 失败时的 `prepare_creds()` 安全回滚。 |
-| `src/misc/userns/userns_hooks.c` | 核心闸门与入口：`security_capable`、`capable_wrt_inode_uidgid`、`mount_capable`、`unshare_nsproxy_namespaces`、`inc_ucount`/`alloc_ucounts`/`set_cred_ucounts`、`chown_common`（回退 `fchownat`+`fchown`）、`copy_creds`、`ksys_unshare`，以及无 LSM 时的 cred hook 回退。 |
+| `src/misc/userns/userns_hooks.c` | 核心闸门与入口：`security_capable`、`capable_wrt_inode_uidgid`、`mount_capable`、`unshare_nsproxy_namespaces`、`inc_ucount`/`alloc_ucounts`/`set_cred_ucounts`、`chown_common`（回退 `fchownat`+`fchown`）、受控 `__arm64_sys_chroot`、`copy_creds`、`ksys_unshare`，以及无 LSM 时的 cred hook 回退。 |
 | `src/misc/userns/userns_owner.c` | 内核私有/受管 namespace 的属主与配对引用计数：`mnt_ns`（`put_mnt_ns` + `mntns_operations.put` 幂等双守门）、`uts_ns`、`net_ns`（原生 `register_pernet_subsys`）、`cgroup_ns`、`time_ns`，以及 `fs_context_for_mount`。 |
 | `src/misc/userns/userns_nsops.c` | `/proc/<pid>/ns/user` 的 `proc_ns_operations`，向 `droid_lkm.ko` 注册 `user` namespace 类型及跨模块 `get_user_ns`/`put_user_ns` 回调。 |
 | `src/misc/userns/userns_proc.c` | `/proc/<pid>/{uid_map,gid_map,setgroups}` 实现（通过直接替换 `proc_t{g,}id_base_inode_operations.lookup` 槽位挂载）。 |
@@ -53,7 +53,7 @@ Android GKI 内核默认关闭 `CONFIG_USER_NS=n`，导致内核在编译期将�
 - **高频热点（走 `ds_bhook` 单指令 4 字节 `B` 跳板，不满足时自动退回 `kprobe`）**：
   - `security_capable`、`capable_wrt_inode_uidgid`、`set_cred_ucounts`、`copy_creds`
 - **低频冷路径（`kprobe`，零热路径负担）**：
-  - `mount_capable`、`unshare_nsproxy_namespaces`、`chown_common`、`inc_ucount`、`alloc_ucounts`、`ksys_unshare`
+  - `mount_capable`、`unshare_nsproxy_namespaces`、`chown_common`、`__arm64_sys_chroot`、`inc_ucount`、`alloc_ucounts`、`ksys_unshare`
   - namespace 属主配对：`copy_mnt_ns`/`put_mnt_ns`、`copy_utsname`/`free_uts_ns`、`copy_cgroup_ns`/`free_cgroup_ns`、`copy_time_ns`/`free_time_ns`、`fs_context_for_mount`（`net` 完全走原生 `pernet_operations` 无需 hook `copy_net_ns`）
 
 ### 3.2 F3 安装顺序不变量（严禁破坏）
@@ -95,11 +95,12 @@ Android GKI 内核默认关闭 `CONFIG_USER_NS=n`，导致内核在编译期将�
 
 ## 5. 安全红线（绝不可退让）
 
-1. **禁止假 userns 持有对 `init_user_ns` 的任何能力**：`droid_lkm_userns_seccap_eval()` 对 `ns == init_user_ns` 且 `cred` 位于假 userns 的请求一律返回 `-EPERM`。
-2. **受限假 userns（`!u->privileged`）严禁 `CAP_SETUID` / `CAP_SETGID`（P0-1 LPE 防线）**：
+1. **禁止假 userns 持有对 `init_user_ns` 的任何能力**：`droid_lkm_userns_seccap_eval()` 对 `ns == init_user_ns` 且 `cred` 位于假 userns 的请求一律返回 `-EPERM`。唯一操作级编译期失真修正针对 `SYSCALL_DEFINE1(chroot)`（`CONFIG_USER_NS=n` 下将 `current_user_ns()` 展成 `&init_user_ns`）：仅当任务在 `__arm64_sys_chroot` 包装器内、匹配栈上登记的 `(current, cred)` 令牌且满足 `in_task()`、`CAP_SYS_CHROOT` 与 `privileged || PFA_NO_NEW_PRIVS` 时，将目标命名空间翻译回 `cred->user_ns` 并透传给原 `security_capable()`（保留 `cap_capable` + SELinux + BPF LSM 完整决策链）。
+2. **受限假 userns（`!u->privileged`）严禁 `CAP_SETUID` / `CAP_SETGID` 并强制 `PFA_NO_NEW_PRIVS`（P0-1 / setuid+chroot LPE 防线）**：
    - `userns_cred.c`：对 `!u->privileged` 从 `cap_{inheritable,permitted,effective,ambient,bset}` 全部剥离 `CAP_SETUID` 和 `CAP_SETGID`；
-   - `userns_hooks.c`：`droid_lkm_userns_seccap_eval()` 对 `!targ_u->privileged` 硬拦截 `CAP_SETUID`/`CAP_SETGID`（连父属主规则也不可绕过，仅宿主 root 或特权祖先放行）。
-   - 原因：`make_kuid()`/`make_kgid()` 在 `CONFIG_USER_NS=n` 下退化为恒等映射，若放行这两个能力，非特权进程调 `setresuid(0)` / `setfsuid(0)` / `setresgid(42)` 会直接改写全局内核 UID/GID 并穿透 VFS DAC 与 `kill()` 权限检查。
+   - `userns_hooks.c`：`droid_lkm_userns_seccap_eval()` 对 `!targ_u->privileged` 硬拦截 `CAP_SETUID`/`CAP_SETGID`（连父属主规则也不可绕过，仅宿主 root 或特权祖先放行）；
+   - `userns_hooks.c` & `userns_nsops.c`：在 `unshare`（预分配回滚 cred 消除 OOM 残留窗口）/ `clone` / `setns` 进入 `!u->privileged` 假 userns 时，通过 BTF 严格校验（偏移 + 宽度 + 对齐 + 结构体边界）的 `task_struct.atomic_flags` 不可逆置位 `PFA_NO_NEW_PRIVS`，并补齐 `CLONE_FS`/`CLONE_THREAD`、`fs_struct.users == 1`（`setns`）与 `current_chrooted()` 防逃逸门禁（缺失 `atomic_flags` BTF 或 `current_chrooted` 时受控 `chroot` 自动 fail-closed 为 `unsupported`）。
+   - 原因：`make_kuid()`/`make_kgid()` 在 `CONFIG_USER_NS=n` 下退化为恒等映射，若放行这两个能力或允许无 `NO_NEW_PRIVS` 的 `chroot`/挂载，非特权进程可通过 `setresuid(0)` 或伪造根目录执行 setuid-root 二进制穿透 VFS DAC 与 `kill()` 权限检查。
 3. **引用失败必须 fail-closed**：`droid_lkm_userns_cred_fail_closed()` 在把 `user_ns` 退回 `init_user_ns` 前必须先清空全部 5 组 capability 集合（F1-a/F1-b）。
 4. **`unshare` 失败回滚必须分配新 cred**：通过 `droid_lkm_userns_rollback_current()` 走 `prepare_creds()` 构造 `subscribers == 0` 的未提交凭证再 `commit_creds()`，严禁把 `get_task_cred()` 返回的共享只读凭证强转给 `commit_creds()`。
 5. **模块驻留不可撤销**：一旦注册 `proc_ns_operations` 或向 `security_hook_heads` 挂载不可逆 LSM 节点，即通过 `try_module_get(THIS_MODULE)` 锁定驻留（`rmmod` 必须返回 `-EBUSY`）。

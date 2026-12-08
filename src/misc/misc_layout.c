@@ -25,6 +25,8 @@ enum {
 	DROID_LKM_MISC_F_TASK_REAL_CRED,
 	DROID_LKM_MISC_F_TASK_FS,
 	DROID_LKM_MISC_F_TASK_NSPROXY,
+	DROID_LKM_MISC_F_TASK_ATOMIC_FLAGS,
+	DROID_LKM_MISC_F_FS_USERS,
 	DROID_LKM_MISC_F_MNTNS_NS,
 	DROID_LKM_MISC_F_MNTNS_USER_NS,
 	DROID_LKM_MISC_F_UTSNS_USER_NS,
@@ -51,6 +53,16 @@ static struct ds_compat_field droid_lkm_misc_fields[DROID_LKM_MISC_F_COUNT] = {
 		.type = "task_struct", .member = "nsproxy",
 		.build = offsetof(struct task_struct, nsproxy),
 	},
+	[DROID_LKM_MISC_F_TASK_ATOMIC_FLAGS] = {
+		.type = "task_struct", .member = "atomic_flags",
+		.build = offsetof(struct task_struct, atomic_flags),
+		.build_size = sizeof(unsigned long),
+	},
+	[DROID_LKM_MISC_F_FS_USERS] = {
+		.type = "fs_struct", .member = "users",
+		.build = offsetof(struct fs_struct, users),
+		.build_size = sizeof(int),
+	},
 	[DROID_LKM_MISC_F_MNTNS_NS] = {
 		.type = "mnt_namespace", .member = "ns",
 	},
@@ -71,8 +83,19 @@ static struct ds_compat_field droid_lkm_misc_fields[DROID_LKM_MISC_F_COUNT] = {
 	},
 };
 
-static struct ds_compat_type droid_lkm_misc_types[] = {
-	{ .name = "task_struct", .build = sizeof(struct task_struct) },
+enum {
+	DROID_LKM_MISC_T_TASK_STRUCT,
+	DROID_LKM_MISC_T_FS_STRUCT,
+	DROID_LKM_MISC_T_COUNT
+};
+
+static struct ds_compat_type droid_lkm_misc_types[DROID_LKM_MISC_T_COUNT] = {
+	[DROID_LKM_MISC_T_TASK_STRUCT] = {
+		.name = "task_struct", .build = sizeof(struct task_struct),
+	},
+	[DROID_LKM_MISC_T_FS_STRUCT] = {
+		.name = "fs_struct", .build = sizeof(struct fs_struct),
+	},
 };
 
 static struct ds_compat_layout droid_lkm_misc_layout = {
@@ -88,6 +111,8 @@ u32 droid_lkm_misc_task_cred_off;
 u32 droid_lkm_misc_task_real_cred_off;
 u32 droid_lkm_misc_task_fs_off;
 u32 droid_lkm_misc_task_nsproxy_off;
+u32 droid_lkm_misc_task_atomic_flags_off;
+u32 droid_lkm_misc_fs_users_off;
 u32 droid_lkm_misc_mntns_ns_off;
 u32 droid_lkm_misc_mntns_user_ns_off;
 u32 droid_lkm_misc_utsns_user_ns_off;
@@ -95,6 +120,8 @@ u32 droid_lkm_misc_netns_user_ns_off;
 u32 droid_lkm_misc_cgroupns_user_ns_off;
 u32 droid_lkm_misc_timens_user_ns_off;
 
+bool droid_lkm_misc_task_atomic_flags_ok;
+bool droid_lkm_misc_fs_users_ok;
 bool droid_lkm_misc_mntns_ns_ok;
 bool droid_lkm_misc_mntns_user_ns_ok;
 bool droid_lkm_misc_utsns_user_ns_ok;
@@ -132,6 +159,38 @@ void droid_lkm_misc_layout_init(void)
 		droid_lkm_misc_fields[DROID_LKM_MISC_F_TASK_FS].live;
 	droid_lkm_misc_task_nsproxy_off =
 		droid_lkm_misc_fields[DROID_LKM_MISC_F_TASK_NSPROXY].live;
+
+	{
+		const struct ds_compat_field *af =
+			&droid_lkm_misc_fields[DROID_LKM_MISC_F_TASK_ATOMIC_FLAGS];
+		const struct ds_compat_type *ts =
+			&droid_lkm_misc_types[DROID_LKM_MISC_T_TASK_STRUCT];
+
+		droid_lkm_misc_task_atomic_flags_ok =
+			af->state == DS_COMPAT_OK &&
+			af->live_size == sizeof(unsigned long) &&
+			(af->live % __alignof__(unsigned long)) == 0 &&
+			ts->state == DS_COMPAT_OK &&
+			af->live + sizeof(unsigned long) <= ts->live;
+		droid_lkm_misc_task_atomic_flags_off =
+			droid_lkm_misc_task_atomic_flags_ok ? af->live : 0;
+	}
+
+	{
+		const struct ds_compat_field *fu =
+			&droid_lkm_misc_fields[DROID_LKM_MISC_F_FS_USERS];
+		const struct ds_compat_type *fs =
+			&droid_lkm_misc_types[DROID_LKM_MISC_T_FS_STRUCT];
+
+		droid_lkm_misc_fs_users_ok =
+			fu->state == DS_COMPAT_OK &&
+			fu->live_size == sizeof(int) &&
+			(fu->live % __alignof__(int)) == 0 &&
+			fs->state == DS_COMPAT_OK &&
+			fu->live + sizeof(int) <= fs->live;
+		droid_lkm_misc_fs_users_off =
+			droid_lkm_misc_fs_users_ok ? fu->live : 0;
+	}
 
 	droid_lkm_misc_mntns_ns_ok = ds_compat_layout_verified(
 		droid_lkm_misc_fields[DROID_LKM_MISC_F_MNTNS_NS].state);

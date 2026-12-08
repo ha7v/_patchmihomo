@@ -33,6 +33,10 @@
 #endif
 #include <linux/atomic.h>
 #include <linux/err.h>
+#include <linux/hardirq.h>
+#include <linux/list.h>
+#include <linux/preempt.h>
+#include <linux/spinlock.h>
 #include <linux/uidgid.h>
 #include <asm/barrier.h>
 #include <asm/ptrace.h>
@@ -61,6 +65,7 @@ static struct ds_hook droid_lkm_userns_seccap_hook;
 static struct ds_hook droid_lkm_userns_chown_hook;
 static struct ds_hook droid_lkm_userns_fchownat_hook;
 static struct ds_hook droid_lkm_userns_fchown_hook;
+static struct ds_hook droid_lkm_userns_chroot_hook;
 static struct ds_hook droid_lkm_userns_incuc_hook;
 static struct ds_hook droid_lkm_userns_allocuc_hook;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
@@ -95,6 +100,7 @@ static int (*droid_lkm_userns_chown_orig)(const struct path *path,
 					  uid_t user, gid_t group);
 static long (*droid_lkm_userns_fchownat_orig)(const struct pt_regs *regs);
 static long (*droid_lkm_userns_fchown_orig)(const struct pt_regs *regs);
+static long (*droid_lkm_userns_chroot_orig)(const struct pt_regs *regs);
 static struct ucounts *(*droid_lkm_userns_incuc_orig)(struct user_namespace *ns,
 						      kuid_t uid,
 						      enum ucount_type type);
@@ -210,6 +216,37 @@ droid_lkm_userns_transfer_wrap(struct cred *new, const struct cred *old)
 	ds_hook_leave(&droid_lkm_userns_transfer_hook);
 }
 
+struct droid_lkm_userns_chroot_ctx {
+	struct list_head node;
+	struct task_struct *task;
+	const struct cred *cred;
+};
+
+static LIST_HEAD(droid_lkm_userns_chroot_tasks);
+static DEFINE_SPINLOCK(droid_lkm_userns_chroot_lock);
+static atomic_t droid_lkm_userns_chroot_active = ATOMIC_INIT(0);
+
+static bool droid_lkm_userns_in_chroot(const struct task_struct *task,
+				       const struct cred *cred)
+{
+	struct droid_lkm_userns_chroot_ctx *ctx;
+	unsigned long flags;
+	bool found = false;
+
+	if (likely(!atomic_read(&droid_lkm_userns_chroot_active)))
+		return false;
+
+	spin_lock_irqsave(&droid_lkm_userns_chroot_lock, flags);
+	list_for_each_entry(ctx, &droid_lkm_userns_chroot_tasks, node) {
+		if (ctx->task == task && ctx->cred == cred) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&droid_lkm_userns_chroot_lock, flags);
+	return found;
+}
+
 static __nocfi noinline int
 droid_lkm_userns_seccap_eval(const struct cred *cred, struct user_namespace *ns,
 			     int cap, unsigned int opts,
@@ -230,9 +267,28 @@ droid_lkm_userns_seccap_eval(const struct cred *cred, struct user_namespace *ns,
 	/*
 	 * Security boundary 1: a fake user namespace NEVER holds capabilities
 	 * over the initial user namespace (host root).
+	 *
+	 * One narrowly scoped compile-time namespace fixup: under
+	 * CONFIG_USER_NS=n, SYSCALL_DEFINE1(chroot) expands current_user_ns()
+	 * to &init_user_ns. When the calling task is inside our
+	 * __arm64_sys_chroot wrapper with the exact bound cred, translate the
+	 * target namespace back to cred->user_ns and delegate to orig() so the
+	 * entire kernel LSM capable chain (cap_capable + SELinux + BPF LSM)
+	 * still runs verbatim.
 	 */
-	if (ns == droid_lkm_userns_init_uns)
+	if (ns == droid_lkm_userns_init_uns) {
+		if (cap == CAP_SYS_CHROOT && in_task() && cred &&
+		    cred == current_cred() &&
+		    droid_lkm_userns_in_chroot(current, cred)) {
+			cred_u = droid_lkm_userns_from_ns(cred->user_ns);
+			if (cred_u &&
+			    cap_raised(cred->cap_effective, CAP_SYS_CHROOT) &&
+			    (cred_u->privileged ||
+			     droid_lkm_misc_task_has_nnp(current)))
+				return orig(cred, cred->user_ns, cap, opts);
+		}
 		return -EPERM;
+	}
 
 	targ_u = droid_lkm_userns_from_ns(ns);
 	if (!targ_u)
@@ -365,7 +421,7 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_nsproxy_wrap(unsigned long
 DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_unshare_wrap(unsigned long flags)
 {
 	struct droid_lkm_userns *u;
-	const struct cred *old;
+	struct cred *rb;
 	unsigned long rest;
 	int ret;
 	typeof(droid_lkm_userns_unshare_orig) orig = DROID_LKM_USERNS_ORIG(unshare);
@@ -381,12 +437,6 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_unshare_wrap(unsigned long
 		return ret;
 	}
 
-	/* upstream rejects this pair before it touches anything */
-	if (flags & CLONE_FS) {
-		ds_hook_leave(&droid_lkm_userns_unshare_hook);
-		return -EINVAL;
-	}
-
 	/* allocate before the kernel changes anything, so failure is free */
 	u = droid_lkm_userns_create(droid_lkm_userns_of(current));
 	if (IS_ERR(u)) {
@@ -394,27 +444,50 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_unshare_wrap(unsigned long
 		return PTR_ERR(u);
 	}
 
-	old = get_task_cred(current);
+	/*
+	 * Pre-allocate a private rollback cred before committing the fake
+	 * userns cred, so an error in orig(rest) can always commit_creds(rb)
+	 * atomically without any OOM failure leaving a fake cred behind.
+	 */
+	rb = droid_lkm_misc_ks.prepare_creds();
+	if (!rb) {
+		droid_lkm_userns_put(u);
+		ds_hook_leave(&droid_lkm_userns_unshare_hook);
+		return -ENOMEM;
+	}
 
 	ret = droid_lkm_userns_install_current(u);
 	if (ret) {
-		put_cred(old);
+		put_cred(rb);
 		droid_lkm_userns_put(u);
 		ds_hook_leave(&droid_lkm_userns_unshare_hook);
 		return ret;
 	}
 
-	rest = flags & ~CLONE_NEWUSER;
+	/*
+	 * Mirror ksys_unshare() in kernel/fork.c: CLONE_NEWUSER implies
+	 * CLONE_THREAD (rejects multi-threaded callers) and CLONE_FS (splits
+	 * shared fs_struct so a later chroot cannot affect outside tasks).
+	 */
+	rest = (flags & ~CLONE_NEWUSER) | CLONE_THREAD | CLONE_FS;
 	ret = orig(rest);
 	ds_hook_leave(&droid_lkm_userns_unshare_hook);
 	if (ret) {
-		droid_lkm_userns_rollback_current(old);
-		put_cred(old);
+		droid_lkm_misc_ks.commit_creds(rb);
 		droid_lkm_userns_put(u);
 		return ret;
 	}
 
-	put_cred(old);
+	/*
+	 * Confined fake userns LPE defense: under CONFIG_USER_NS=n,
+	 * bprm_fill_uid() ignores uid_map so setuid binaries would still grant
+	 * host root across chroot/bind-mount. Pin PFA_NO_NEW_PRIVS irrevocably
+	 * once the unshare succeeds.
+	 */
+	if (!u->privileged)
+		(void)droid_lkm_misc_task_set_nnp(current);
+
+	put_cred(rb);
 	droid_lkm_userns_put(u);
 
 	return 0;
@@ -433,12 +506,19 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_creds_wrap(struct task_str
 		return -EINVAL;
 	}
 
-	/* a thread clone shares credentials, so it cannot own a namespace */
-	if (!(clone_flags & CLONE_NEWUSER) || (clone_flags & CLONE_THREAD) ||
-	    !READ_ONCE(droid_lkm_userns_ready)) {
+	if (!(clone_flags & CLONE_NEWUSER) || !READ_ONCE(droid_lkm_userns_ready)) {
 		ret = orig(p, clone_flags);
 		ds_hook_leave(&droid_lkm_userns_creds_hook);
 		return ret;
+	}
+
+	/*
+	 * Mirror copy_process() in kernel/fork.c: CLONE_NEWUSER cannot share
+	 * a thread group (CLONE_THREAD) or root/cwd fs_struct (CLONE_FS).
+	 */
+	if (clone_flags & (CLONE_THREAD | CLONE_FS)) {
+		ds_hook_leave(&droid_lkm_userns_creds_hook);
+		return -EINVAL;
 	}
 
 	u = droid_lkm_userns_create(droid_lkm_userns_of(current));
@@ -465,6 +545,13 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_creds_wrap(struct task_str
 		if (p_cred && p_cred != p_real)
 			(void)droid_lkm_userns_install_cred(p_cred, u);
 	}
+
+	/*
+	 * Pin PFA_NO_NEW_PRIVS on confined child before it ever runs; any
+	 * later CLONE_FS helper (e.g. Firefox Chroot Helper) inherits it.
+	 */
+	if (!u->privileged)
+		(void)droid_lkm_misc_task_set_nnp(p);
 
 	droid_lkm_userns_put(u);
 
@@ -679,6 +766,68 @@ droid_lkm_userns_fchown_wrap(const struct pt_regs *regs)
 
 	ret = orig(regs);
 	ds_hook_leave(&droid_lkm_userns_fchown_hook);
+	return ret;
+}
+
+/*
+ * Scoped chroot() translation for fake userns: under CONFIG_USER_NS=n,
+ * SYSCALL_DEFINE1(chroot) in fs/open.c expands current_user_ns() to
+ * &init_user_ns, which security boundary 1 refuses. Register a stack-local
+ * (task, cred) token for the duration of orig(regs) only after verifying
+ * CAP_SYS_CHROOT and (privileged || PFA_NO_NEW_PRIVS). In seccap_eval(), the
+ * matching check is redirected to orig(cred, cred->user_ns, cap, opts) so the
+ * full LSM capable chain, VFS path lookup, path_permission, security_path_chroot,
+ * and set_fs_root() all execute intact.
+ */
+DROID_LKM_ENTRY __nocfi noinline long
+droid_lkm_userns_chroot_wrap(const struct pt_regs *regs)
+{
+	typeof(droid_lkm_userns_chroot_orig) orig =
+		DROID_LKM_USERNS_ORIG(chroot);
+	struct droid_lkm_userns_chroot_ctx ctx;
+	const struct cred *cred;
+	struct droid_lkm_userns *u;
+	unsigned long flags;
+	long ret;
+
+	if (!orig) {
+		ds_hook_leave(&droid_lkm_userns_chroot_hook);
+		return -EINVAL;
+	}
+	if (!regs) {
+		ds_hook_leave(&droid_lkm_userns_chroot_hook);
+		return -EFAULT;
+	}
+
+	cred = current_cred();
+	u = cred ? droid_lkm_userns_from_ns(cred->user_ns) : NULL;
+	if (!u) {
+		ret = orig(regs);
+		ds_hook_leave(&droid_lkm_userns_chroot_hook);
+		return ret;
+	}
+
+	if (!cap_raised(cred->cap_effective, CAP_SYS_CHROOT) ||
+	    (!u->privileged && !droid_lkm_misc_task_has_nnp(current))) {
+		ds_hook_leave(&droid_lkm_userns_chroot_hook);
+		return -EPERM;
+	}
+
+	ctx.task = current;
+	ctx.cred = cred;
+	spin_lock_irqsave(&droid_lkm_userns_chroot_lock, flags);
+	list_add(&ctx.node, &droid_lkm_userns_chroot_tasks);
+	atomic_inc(&droid_lkm_userns_chroot_active);
+	spin_unlock_irqrestore(&droid_lkm_userns_chroot_lock, flags);
+
+	ret = orig(regs);
+
+	spin_lock_irqsave(&droid_lkm_userns_chroot_lock, flags);
+	list_del(&ctx.node);
+	atomic_dec(&droid_lkm_userns_chroot_active);
+	spin_unlock_irqrestore(&droid_lkm_userns_chroot_lock, flags);
+
+	ds_hook_leave(&droid_lkm_userns_chroot_hook);
 	return ret;
 }
 
@@ -967,6 +1116,26 @@ int droid_lkm_userns_hooks_init(void)
 	}
 
 	/*
+	 * Optional guarded chroot() support (needed by Firefox/Camoufox Linux
+	 * SandboxChroot). Fail-closed unless BTF-verified task atomic_flags
+	 * (for PFA_NO_NEW_PRIVS) and current_chrooted() guard are both active.
+	 */
+	if (droid_lkm_misc_task_atomic_flags_ok &&
+	    droid_lkm_misc_ks.current_chrooted &&
+	    droid_lkm_misc_sym("__arm64_sys_chroot") &&
+	    !droid_lkm_userns_hook_lowfreq(&droid_lkm_userns_chroot_hook,
+					   "__arm64_sys_chroot",
+					   "droid_lkm_userns_chroot_wrap",
+					   (void **)&droid_lkm_userns_chroot_orig,
+					   HK_REDIR_GUARD_CALLER)) {
+		droid_lkm_misc_report("userns chroot", "ready",
+				      "guarded __arm64_sys_chroot (nnp+current_chrooted)");
+	} else {
+		droid_lkm_misc_report("userns chroot", "unsupported",
+				      "requires atomic_flags BTF + current_chrooted + __arm64_sys_chroot");
+	}
+
+	/*
 	 * Step 2 (F3): Credential accounting BEFORE any producer hook is
 	 * installed. Prefer native BTF-verified LSM security_hook_heads;
 	 * fall back to ds_hook when LSM splice is unavailable (e.g. 6.12+).
@@ -1042,6 +1211,8 @@ out_putcred:
 	droid_lkm_userns_unhook(&droid_lkm_userns_putcred_hook,
 				(void **)&droid_lkm_userns_putcred_orig);
 out_chown:
+	droid_lkm_userns_unhook(&droid_lkm_userns_chroot_hook,
+				(void **)&droid_lkm_userns_chroot_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_fchown_hook,
 				(void **)&droid_lkm_userns_fchown_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_fchownat_hook,
@@ -1082,6 +1253,8 @@ void droid_lkm_userns_hooks_exit(void)
 				(void **)&droid_lkm_userns_unshare_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_creds_hook,
 				(void **)&droid_lkm_userns_creds_orig);
+	droid_lkm_userns_unhook(&droid_lkm_userns_chroot_hook,
+				(void **)&droid_lkm_userns_chroot_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_fchown_hook,
 				(void **)&droid_lkm_userns_fchown_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_fchownat_hook,

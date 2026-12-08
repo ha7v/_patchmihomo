@@ -174,6 +174,13 @@ static bool droid_lkm_userns_creator_privileged(const struct droid_lkm_userns *p
 	return parent->privileged && uid_eq(current_euid(), GLOBAL_ROOT_UID);
 }
 
+static __nocfi noinline bool droid_lkm_userns_is_chrooted(void)
+{
+	if (!droid_lkm_misc_ks.current_chrooted)
+		return false;
+	return droid_lkm_misc_ks.current_chrooted();
+}
+
 /*
  * mirrors create_user_ns(): level, parent, owner, group, flags, empty maps, only the
  * work_struct stays zeroed
@@ -187,6 +194,13 @@ struct droid_lkm_userns *droid_lkm_userns_create(struct droid_lkm_userns *parent
 
 	if (parent && parent->level > 32)
 		return ERR_PTR(-EINVAL);
+
+	/*
+	 * Mirror create_user_ns() in kernel/user_namespace.c: a chrooted task
+	 * must not create a new user namespace (prevents nested chroot escape).
+	 */
+	if (droid_lkm_userns_is_chrooted())
+		return ERR_PTR(-EPERM);
 
 	u = kzalloc(sizeof(*u), GFP_KERNEL);
 	if (!u)

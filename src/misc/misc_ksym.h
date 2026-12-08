@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <linux/module.h>
 #include <linux/cred.h>
+#include <linux/fs_struct.h>
 #include <linux/key.h>
 #include <linux/proc_ns.h>
 #include <linux/nsproxy.h>
@@ -56,6 +57,7 @@ struct droid_lkm_misc_ksym {
 	typeof(&prepare_creds)			prepare_creds;
 	typeof(&commit_creds)			commit_creds;
 	typeof(&key_put)			key_put;
+	typeof(&current_chrooted)		current_chrooted;
 	typeof(&register_pernet_subsys)		register_pernet_subsys;
 	typeof(&unregister_pernet_subsys)	unregister_pernet_subsys;
 

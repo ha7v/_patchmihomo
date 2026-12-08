@@ -59,6 +59,8 @@ int droid_lkm_misc_ksym_init(void)
 	DROID_LKM_MISC_THUNK(commit_creds, "commit_creds",
 		typeof(droid_lkm_misc_ks.commit_creds));
 	DROID_LKM_MISC_THUNK_OPT(key_put, "key_put", typeof(droid_lkm_misc_ks.key_put));
+	DROID_LKM_MISC_THUNK_OPT(current_chrooted, "current_chrooted",
+		typeof(droid_lkm_misc_ks.current_chrooted));
 	DROID_LKM_MISC_THUNK(create_new_namespaces, "create_new_namespaces",
 		typeof(droid_lkm_misc_ks.create_new_namespaces));
 
@@ -94,6 +96,8 @@ int droid_lkm_misc_ksym_init(void)
 static const char *const droid_lkm_misc_probe_syms[] = {
 	"ksys_unshare",
 	"copy_creds",
+	"__arm64_sys_chroot",
+	"current_chrooted",
 	"capable_wrt_inode_uidgid",
 	"copy_mnt_ns",
 	"mntns_operations",
