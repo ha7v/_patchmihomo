@@ -7,10 +7,13 @@ set -e
 cd "$(dirname "$0")/.."
 
 SDKREV=$(cat .sdk-version)
+SDK_URL='git@github.com:ha7v/KMSDK.git'
 
-if [ ! -d .sdk/.git ]; then
+if [ ! -e .sdk/.git ]; then
 	rm -rf .sdk
-	git clone git@github.com:Dere3046/KMSDK.git .sdk
+	git clone "$SDK_URL" .sdk
+else
+	git -C .sdk remote set-url origin "$SDK_URL"
 fi
 
 case $SDKREV in
@@ -24,5 +27,11 @@ case $SDKREV in
 	git -C .sdk checkout -q FETCH_HEAD
 	;;
 esac
+
+# Wave 1: use the forks until upstream PRs 1-5 merge.
+for _repo in KallRecon Type_info KernCall HooKern; do
+	GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+${GIT_CONFIG_PARAMETERS} }'url.https://github.com/ha7v/${_repo}.git.insteadOf=https://github.com/Dere3046/${_repo}.git'"
+done
+export GIT_CONFIG_PARAMETERS
 
 exec .sdk/scripts/sdk install

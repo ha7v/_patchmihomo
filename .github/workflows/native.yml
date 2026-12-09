@@ -8,6 +8,7 @@ on:
       - 'src/main/pidns/**'
       - 'Makefile'
       - 'deps.lst'
+      - '.sdk-version'
       - 'scripts/fetch-deps.sh'
       - '.github/workflows/native.yml'
 

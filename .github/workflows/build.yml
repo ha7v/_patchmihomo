@@ -7,6 +7,7 @@ on:
       - 'Makefile'
       - 'mk/**'
       - 'deps.lst'
+      - '.sdk-version'
       - 'scripts/fetch-deps.sh'
       - '.github/workflows/build.yml'
   workflow_dispatch:
