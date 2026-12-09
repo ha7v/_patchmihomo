@@ -955,6 +955,7 @@ DROID_LKM_ENTRY __nocfi noinline struct nsproxy *droid_lkm_cnn_wrap(unsigned lon
 					  (CLONE_NEWPID | CLONE_NEWIPC);
 	struct pid_namespace *new_pid = NULL;
 	struct ipc_namespace *new_ipc = NULL;
+	struct user_namespace *target_uns;
 	struct nsproxy *nsp;
 
 	if (!want_pid && !want_ipc)
@@ -964,6 +965,12 @@ DROID_LKM_ENTRY __nocfi noinline struct nsproxy *droid_lkm_cnn_wrap(unsigned lon
 	if (!droid_lkm_gate_allow())
 		return droid_lkm_nsproxy_finish(
 			droid_lkm_cnn_call(flags, tsk, user_ns, fs), true);
+
+	target_uns = (user_ns && user_ns != droid_lkm_ks.init_user_ns) ?
+			     user_ns :
+			     (droid_lkm_task_cred(tsk) ?
+				      droid_lkm_task_cred(tsk)->user_ns :
+				      NULL);
 
 	if (want_pid) {
 		struct pid_namespace *old;
@@ -979,7 +986,7 @@ DROID_LKM_ENTRY __nocfi noinline struct nsproxy *droid_lkm_cnn_wrap(unsigned lon
 			ds_hook_leave(&droid_lkm_cnn_hook);
 			return ERR_PTR(-EINVAL);
 		}
-		new_pid = droid_lkm_pidns_create(old);
+		new_pid = droid_lkm_pidns_create_for(old, target_uns);
 		if (IS_ERR(new_pid)) {
 			droid_lkm_warn("nsproxy: pidns create failed: %ld\n",
 				PTR_ERR(new_pid));
@@ -989,7 +996,7 @@ DROID_LKM_ENTRY __nocfi noinline struct nsproxy *droid_lkm_cnn_wrap(unsigned lon
 	}
 
 	if (want_ipc) {
-		new_ipc = droid_lkm_ipcns_create();
+		new_ipc = droid_lkm_ipcns_create_for(target_uns);
 		if (IS_ERR(new_ipc)) {
 			droid_lkm_warn("nsproxy: ipcns create failed: %ld\n",
 				PTR_ERR(new_ipc));
@@ -1042,6 +1049,7 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_cn_wrap(unsigned long flags, stru
 	struct nsproxy *old_nsp = droid_lkm_task_nsproxy(tsk);
 	struct pid_namespace *new_pid = NULL;
 	struct ipc_namespace *new_ipc = NULL;
+	struct user_namespace *target_uns;
 	struct nsproxy *priv;
 	int ret;
 
@@ -1073,6 +1081,10 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_cn_wrap(unsigned long flags, stru
 	    (CLONE_NEWIPC | CLONE_SYSVSEM))
 		return droid_lkm_cn_call(flags, tsk);
 
+	target_uns = droid_lkm_task_cred(tsk) ?
+			     droid_lkm_task_cred(tsk)->user_ns :
+			     NULL;
+
 	if (want_pid) {
 		struct pid_namespace *old;
 
@@ -1087,7 +1099,7 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_cn_wrap(unsigned long flags, stru
 			ds_hook_leave(&droid_lkm_cn_hook);
 			return -EINVAL;
 		}
-		new_pid = droid_lkm_pidns_create(old);
+		new_pid = droid_lkm_pidns_create_for(old, target_uns);
 		if (IS_ERR(new_pid)) {
 			ds_hook_leave(&droid_lkm_cn_hook);
 			return PTR_ERR(new_pid);
@@ -1095,7 +1107,7 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_cn_wrap(unsigned long flags, stru
 	}
 
 	if (want_ipc) {
-		new_ipc = droid_lkm_ipcns_create();
+		new_ipc = droid_lkm_ipcns_create_for(target_uns);
 		if (IS_ERR(new_ipc)) {
 			droid_lkm_pidns_put(new_pid);
 			ds_hook_leave(&droid_lkm_cn_hook);

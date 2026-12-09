@@ -31,6 +31,7 @@
 #include "ipc_sysctl.h"
 #include "ipc_mqueue_compat.h"
 #include "ds_nsops.h"
+#include "ds_proc.h"
 #include "ipc_util.h"
 
 /*
@@ -174,6 +175,29 @@ static void droid_lkm_ipcns_destroy_ids(struct ipc_namespace *ns)
 	}
 }
 
+static struct user_namespace *
+droid_lkm_ipcns_detach_user_ns(struct ipc_namespace *ns)
+{
+	struct user_namespace **field;
+	struct user_namespace *cur, *old_uns;
+	struct user_namespace *init_uns = droid_lkm_ks.init_user_ns;
+
+	if (!ns)
+		return NULL;
+	if (droid_lkm_ipcns_kernel_owned &&
+	    !droid_lkm_layout_ok(DROID_LKM_F_IPC_NS_USER_NS))
+		return NULL;
+
+	field = (struct user_namespace **)droid_lkm_ipcns_field(
+		ns, DROID_LKM_F_IPC_NS_USER_NS);
+	cur = READ_ONCE(*field);
+	if (!cur || cur == init_uns)
+		return NULL;
+
+	old_uns = xchg(field, init_uns);
+	return (old_uns && old_uns != init_uns) ? old_uns : NULL;
+}
+
 static void droid_lkm_ipcns_retire_kernel(struct ipc_namespace *ns)
 {
 	if (droid_lkm_caps.sysvipc.owner == DROID_LKM_MODULE) {
@@ -189,13 +213,22 @@ static void droid_lkm_ipcns_retire_work(struct work_struct *work)
 {
 	struct droid_lkm_ipcns_entry *e =
 		container_of(work, struct droid_lkm_ipcns_entry, retire_work);
+	struct user_namespace *old_uns;
 
 	droid_lkm_ipcns_retire_kernel(e->ns);
+	/*
+	 * Reset kernel-owned ipc_ns->user_ns back to init_user_ns before
+	 * dropping the final kernel ref, then drop the fake userns ref after
+	 * free_ipc_ns() completes.
+	 */
+	old_uns = droid_lkm_ipcns_detach_user_ns(e->ns);
 	droid_lkm_put_ipcns_call(e->ns);
+	droid_lkm_userns_drop(old_uns);
 	kfree(e);
 }
 
-static int droid_lkm_ipcns_adopt_kernel(struct ipc_namespace *ns)
+static int droid_lkm_ipcns_adopt_kernel(struct ipc_namespace *ns,
+					struct user_namespace *user_ns)
 {
 	struct droid_lkm_ipcns_entry *e;
 	int err;
@@ -207,6 +240,27 @@ static int droid_lkm_ipcns_adopt_kernel(struct ipc_namespace *ns)
 	e = kzalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
+
+	/*
+	 * Under CONFIG_USER_NS=n, kernel create_ipc_ns() sets ns->user_ns to
+	 * &init_user_ns via the get_user_ns() stub. Attach the fake userns
+	 * owner with a real ref before initializing sysctls and mqueue so
+	 * capability checks and NS_GET_USERNS work identically to 6.6.
+	 */
+	if (droid_lkm_layout_ok(DROID_LKM_F_IPC_NS_USER_NS)) {
+		struct user_namespace *want_uns = user_ns;
+
+		if (!want_uns || want_uns == droid_lkm_ks.init_user_ns)
+			want_uns = droid_lkm_task_cred(current)->user_ns;
+		if (want_uns && want_uns != droid_lkm_ks.init_user_ns) {
+			struct user_namespace *held =
+				droid_lkm_userns_hold(want_uns);
+
+			if (held && held != droid_lkm_ks.init_user_ns)
+				droid_lkm_ipcns_set_user_ns(ns, held);
+		}
+	}
+	droid_lkm_ipcns_trace("adopt", ns);
 
 	if (droid_lkm_caps.sysvipc.owner == DROID_LKM_MODULE) {
 		err = msg_init_ns(ns);
@@ -254,6 +308,7 @@ static int droid_lkm_ipcns_adopt_kernel(struct ipc_namespace *ns)
 out_retire:
 	droid_lkm_ipcns_retire_kernel(ns);
 out_free:
+	droid_lkm_userns_drop(droid_lkm_ipcns_detach_user_ns(ns));
 	kfree(e);
 	return err;
 }
@@ -311,7 +366,7 @@ droid_lkm_copy_ipcs_wrap(unsigned long flags, struct user_namespace *user_ns,
 	if (!(flags & CLONE_NEWIPC) || IS_ERR(ns))
 		return ns;
 
-	err = droid_lkm_ipcns_adopt_kernel(ns);
+	err = droid_lkm_ipcns_adopt_kernel(ns, user_ns);
 	if (err) {
 		droid_lkm_put_ipcns_call(ns);
 		return ERR_PTR(err);
@@ -329,10 +384,12 @@ droid_lkm_put_ipcns_wrap(struct ipc_namespace *ns)
 	droid_lkm_ipcns_maybe_retire(ns);
 }
 
-__nocfi noinline struct ipc_namespace *droid_lkm_ipcns_create(void)
+__nocfi noinline struct ipc_namespace *
+droid_lkm_ipcns_create_for(struct user_namespace *user_ns)
 {
 	struct droid_lkm_ipcns_entry *e;
 	struct ipc_namespace *ns;
+	struct user_namespace *want_uns;
 	int err;
 
 	// kernel creates via copy_ipcs hook
@@ -349,9 +406,11 @@ __nocfi noinline struct ipc_namespace *droid_lkm_ipcns_create(void)
 
 	droid_lkm_ns_set_ops(&ns->ns, &droid_lkm_ipcns_ops, CLONE_NEWIPC);
 	refcount_set(droid_lkm_ipcns_refcount(ns), 1);
-	/* same ownership rule as the fake pid namespace, see droid_lkm_pidns_create */
-	droid_lkm_ipcns_set_user_ns(ns, droid_lkm_task_cred(current)->user_ns);
-	droid_lkm_get_user_ns(droid_lkm_ipcns_user_ns(ns));
+	want_uns = (user_ns && user_ns != droid_lkm_ks.init_user_ns) ?
+			   user_ns :
+			   droid_lkm_task_cred(current)->user_ns;
+	/* Hold a real ref on fake user_ns when droid_lkm_misc is active */
+	droid_lkm_ipcns_set_user_ns(ns, droid_lkm_userns_hold(want_uns));
 	droid_lkm_ipcns_trace("create", ns);
 	droid_lkm_ns_ptr(ns, DROID_LKM_F_IPC_NS_UCOUNTS, struct ucounts) = NULL;
 
@@ -401,12 +460,16 @@ out_ids:
 	ds_free_ipc_ns(ns);
 	return ERR_PTR(err);
 out_inum:
-	if (droid_lkm_ipcns_user_ns(ns))
-		put_user_ns(droid_lkm_ipcns_user_ns(ns));
+	droid_lkm_userns_drop(droid_lkm_ipcns_detach_user_ns(ns));
 	droid_lkm_ks.proc_free_inum(ns->ns.inum);
 out_free:
 	kfree(ns);
 	return ERR_PTR(err);
+}
+
+struct ipc_namespace *droid_lkm_ipcns_create(void)
+{
+	return droid_lkm_ipcns_create_for(NULL);
 }
 
 static __nocfi noinline void ds_free_ipc_ns(struct ipc_namespace *ns)
@@ -430,8 +493,7 @@ static __nocfi noinline void ds_free_ipc_ns(struct ipc_namespace *ns)
 	droid_lkm_ipc_sysctls_retire(ns);
 	droid_lkm_ipcns_destroy_ids(ns);
 
-	if (droid_lkm_ipcns_user_ns(ns))
-		put_user_ns(droid_lkm_ipcns_user_ns(ns));
+	droid_lkm_userns_drop(droid_lkm_ipcns_detach_user_ns(ns));
 	if (ns->ns.inum)
 		droid_lkm_ks.proc_free_inum(ns->ns.inum);
 	kfree(ns);
@@ -907,8 +969,12 @@ __nocfi noinline void droid_lkm_ipcns_exit(void)
 		}
 
 		if (e->kernel_owned) {
+			struct user_namespace *old_uns;
+
 			droid_lkm_ipcns_retire_kernel(e->ns);
+			old_uns = droid_lkm_ipcns_detach_user_ns(e->ns);
 			droid_lkm_put_ipcns_call(e->ns);
+			droid_lkm_userns_drop(old_uns);
 			kfree(e);
 			continue;
 		}
