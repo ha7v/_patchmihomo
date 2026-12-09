@@ -1028,6 +1028,8 @@ static int (*droid_lkm_cn_orig)(unsigned long flags, struct task_struct *tsk);
 static struct ds_hook droid_lkm_cn_hook;
 static bool droid_lkm_cn_hooked;
 
+static void droid_lkm_clone_ctx_rebind(struct task_struct *tsk);
+
 static __nocfi noinline int droid_lkm_cn_call(unsigned long flags,
 				      struct task_struct *tsk)
 {
@@ -1052,6 +1054,8 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_cn_wrap(unsigned long flags, stru
 	struct user_namespace *target_uns;
 	struct nsproxy *priv;
 	int ret;
+
+	droid_lkm_clone_ctx_rebind(tsk);
 
 	if (!want_pid && !want_ipc) {
 		ret = droid_lkm_cn_call(flags, tsk);
@@ -1372,10 +1376,59 @@ struct droid_lkm_clone_args3 {
 };
 
 struct droid_lkm_clone_ctx {
+	struct list_head node;
+	struct task_struct *parent;
 	struct nsproxy *old_nsp;
 	struct nsproxy *priv;
 	struct pid_namespace *new_pid;
+	struct ipc_namespace *new_ipc;
+	bool want_user;
 };
+
+static LIST_HEAD(droid_lkm_clone_user_list);
+static DEFINE_SPINLOCK(droid_lkm_clone_user_lock);
+static atomic_t droid_lkm_clone_user_active = ATOMIC_INIT(0);
+
+/*
+ * When clone()/clone3() combines CLONE_NEWUSER with CLONE_NEWIPC/CLONE_NEWPID,
+ * droid_lkm_clone_ctx_enter() pre-creates the module namespaces before
+ * copy_process() runs copy_creds(CLONE_NEWUSER). Once copy_creds() installs
+ * the child's fake user_ns, copy_namespaces() runs in the same parent context:
+ * rebind the pre-created namespaces to the child's fake user_ns here so
+ * ownership and refcounting match unshare(CLONE_NEWUSER | CLONE_NEWIPC).
+ */
+static void droid_lkm_clone_ctx_rebind(struct task_struct *tsk)
+{
+	struct droid_lkm_clone_ctx *iter;
+	struct pid_namespace *rebind_pid = NULL;
+	struct ipc_namespace *rebind_ipc = NULL;
+	struct user_namespace *child_uns;
+	unsigned long flags;
+
+	if (likely(!atomic_read(&droid_lkm_clone_user_active)) || !tsk)
+		return;
+
+	child_uns = droid_lkm_task_cred(tsk) ?
+			    droid_lkm_task_cred(tsk)->user_ns :
+			    NULL;
+	if (!child_uns || child_uns == droid_lkm_ks.init_user_ns)
+		return;
+
+	spin_lock_irqsave(&droid_lkm_clone_user_lock, flags);
+	list_for_each_entry(iter, &droid_lkm_clone_user_list, node) {
+		if (iter->parent == current) {
+			rebind_pid = iter->new_pid;
+			rebind_ipc = iter->new_ipc;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&droid_lkm_clone_user_lock, flags);
+
+	if (rebind_ipc)
+		droid_lkm_ipcns_rebind_user_ns(rebind_ipc, child_uns);
+	if (rebind_pid)
+		droid_lkm_pidns_rebind_user_ns(rebind_pid, child_uns);
+}
 
 __nocfi noinline int droid_lkm_clone_ctx_enter(unsigned long flags,
 				      struct droid_lkm_clone_ctx *ctx)
@@ -1390,6 +1443,7 @@ __nocfi noinline int droid_lkm_clone_ctx_enter(unsigned long flags,
 	int err;
 
 	memset(ctx, 0, sizeof(*ctx));
+	INIT_LIST_HEAD(&ctx->node);
 	if (!old_nsp)
 		return -EINVAL;
 
@@ -1433,8 +1487,19 @@ __nocfi noinline int droid_lkm_clone_ctx_enter(unsigned long flags,
 	 * (infallible under OOM and preserves exact original namespaces).
 	 */
 	get_nsproxy(old_nsp);
+	ctx->parent = current;
 	ctx->old_nsp = old_nsp;
 	ctx->new_pid = new_pid;
+	ctx->new_ipc = new_ipc;
+	ctx->want_user = !!(flags & CLONE_NEWUSER) && (want_pid || want_ipc);
+	if (ctx->want_user) {
+		unsigned long lflags;
+
+		spin_lock_irqsave(&droid_lkm_clone_user_lock, lflags);
+		list_add(&ctx->node, &droid_lkm_clone_user_list);
+		atomic_inc(&droid_lkm_clone_user_active);
+		spin_unlock_irqrestore(&droid_lkm_clone_user_lock, lflags);
+	}
 	droid_lkm_nsproxy_switch(current, ctx->priv);
 	return 0;
 
@@ -1451,14 +1516,26 @@ __nocfi noinline void droid_lkm_clone_ctx_leave(struct droid_lkm_clone_ctx *ctx,
 	if (!ctx->priv)
 		return;
 
+	if (ctx->want_user) {
+		unsigned long lflags;
+
+		spin_lock_irqsave(&droid_lkm_clone_user_lock, lflags);
+		list_del_init(&ctx->node);
+		atomic_dec(&droid_lkm_clone_user_active);
+		spin_unlock_irqrestore(&droid_lkm_clone_user_lock, lflags);
+		ctx->want_user = false;
+	}
+
 	droid_lkm_nsproxy_switch(current, ctx->old_nsp);
 	if (failed && ctx->new_pid)
 		droid_lkm_pidns_put(ctx->new_pid);
 	else if (!failed)
 		droid_lkm_keepalive_pin();
+	ctx->parent = NULL;
 	ctx->old_nsp = NULL;
 	ctx->priv = NULL;
 	ctx->new_pid = NULL;
+	ctx->new_ipc = NULL;
 }
 
 static int droid_lkm_clone_ns_check(unsigned long flags)
@@ -1468,6 +1545,9 @@ static int droid_lkm_clone_ns_check(unsigned long flags)
 	if ((flags & (CLONE_NEWIPC | CLONE_SYSVSEM)) ==
 	    (CLONE_NEWIPC | CLONE_SYSVSEM))
 		return -EINVAL;
+	if (!(flags & CLONE_NEWUSER) &&
+	    !ns_capable(droid_lkm_current_user_ns(), CAP_SYS_ADMIN))
+		return -EPERM;
 	return 0;
 }
 

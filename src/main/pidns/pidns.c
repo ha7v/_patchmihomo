@@ -391,6 +391,19 @@ DROID_LKM_ENTRY void droid_lkm_pidns_detach_user_ns(struct user_namespace *uns)
 }
 EXPORT_SYMBOL_GPL(droid_lkm_pidns_detach_user_ns);
 
+void droid_lkm_pidns_rebind_user_ns(struct pid_namespace *ns,
+				    struct user_namespace *user_ns)
+{
+	unsigned long flags;
+
+	if (!ns || !user_ns || user_ns == droid_lkm_ks.init_user_ns)
+		return;
+
+	spin_lock_irqsave(&droid_lkm_pidns_lock, flags);
+	droid_lkm_pidns_set_user_ns(ns, user_ns);
+	spin_unlock_irqrestore(&droid_lkm_pidns_lock, flags);
+}
+
 struct pid_namespace *droid_lkm_pidns_task_for_children(struct task_struct *task)
 {
 	struct pid_namespace *ns = NULL;

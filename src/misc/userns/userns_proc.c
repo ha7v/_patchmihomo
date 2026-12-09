@@ -40,6 +40,7 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/dcache.h>
+#include <linux/namei.h>
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
@@ -48,6 +49,7 @@
 #include <linux/user_namespace.h>
 #include <linux/mutex.h>
 
+#include "core.h"
 #include "misc.h"
 #include "misc_ksym.h"
 #include "misc_proc.h"
@@ -78,6 +80,7 @@ static struct dentry *(*droid_lkm_userns_proc_splice_alias)(struct inode *inode,
 static void (*droid_lkm_userns_proc_set_d_op)(struct dentry *dentry,
 		const struct dentry_operations *op);
 static const struct dentry_operations *droid_lkm_userns_proc_dentry_ops;
+static struct dentry_operations droid_lkm_userns_proc_dops;
 
 static struct ds_hook droid_lkm_userns_proc_tgid_hook;
 static struct ds_hook droid_lkm_userns_proc_tid_hook;
@@ -561,6 +564,62 @@ static const struct droid_lkm_userns_proc_file droid_lkm_userns_proc_files[] = {
 	{ "setgroups",	9,	&droid_lkm_userns_setgroups_fops },
 };
 
+/*
+ * Under CONFIG_USER_NS=n, pid_update_inode() -> task_dump_owner() calls stub
+ * make_kuid(cred->user_ns, 0) == GLOBAL_ROOT_UID (0) whenever a task is
+ * non-dumpable (e.g. after dropping root via setresuid()), locking confined
+ * fake-userns tasks out of their own /proc/<pid>/{uid_map,gid_map,setgroups}
+ * with EACCES. Mirror upstream CONFIG_USER_NS=y semantics by mapping container
+ * root (0) down through the task's fake userns (or falling back to ns owner).
+ */
+static void droid_lkm_userns_proc_fix_owner(struct task_struct *task,
+					    struct inode *inode)
+{
+	struct droid_lkm_userns *u;
+
+	if (!task || !inode || !uid_eq(inode->i_uid, GLOBAL_ROOT_UID))
+		return;
+
+	u = droid_lkm_userns_get_of(task);
+	if (!u)
+		return;
+
+	if (!u->privileged) {
+		u32 ruid = droid_lkm_userns_map_down(u, 0, true);
+		u32 rgid = droid_lkm_userns_map_down(u, 0, false);
+
+		inode->i_uid = (ruid != DROID_LKM_USERNS_ID_UNMAPPED) ?
+			KUIDT_INIT(ruid) : u->uns.owner;
+		inode->i_gid = (rgid != DROID_LKM_USERNS_ID_UNMAPPED) ?
+			KGIDT_INIT(rgid) : u->uns.group;
+	}
+	droid_lkm_userns_put(u);
+}
+
+static DROID_LKM_ENTRY __nocfi noinline int
+droid_lkm_userns_proc_revalidate(struct dentry *dentry, unsigned int flags)
+{
+	int ret;
+
+	if (!droid_lkm_userns_proc_dentry_ops ||
+	    !droid_lkm_userns_proc_dentry_ops->d_revalidate)
+		return 1;
+
+	ret = droid_lkm_userns_proc_dentry_ops->d_revalidate(dentry, flags);
+	if (ret > 0 && !(flags & LOOKUP_RCU)) {
+		struct inode *inode = d_inode(dentry);
+		struct pid *pid = inode ? inode->i_private : NULL;
+		struct task_struct *task = pid ?
+			get_pid_task(pid, PIDTYPE_PID) : NULL;
+
+		if (task) {
+			droid_lkm_userns_proc_fix_owner(task, inode);
+			put_task_struct(task);
+		}
+	}
+	return ret;
+}
+
 static __nocfi noinline struct dentry *
 droid_lkm_userns_proc_instantiate(struct dentry *dentry,
 				  struct task_struct *task,
@@ -581,8 +640,9 @@ droid_lkm_userns_proc_instantiate(struct dentry *dentry,
 	inode->i_fop = fops;
 	inode->i_private = task_pid(task);
 	droid_lkm_userns_proc_update_inode(task, inode);
+	droid_lkm_userns_proc_fix_owner(task, inode);
 
-	droid_lkm_userns_proc_set_d_op(dentry, droid_lkm_userns_proc_dentry_ops);
+	droid_lkm_userns_proc_set_d_op(dentry, &droid_lkm_userns_proc_dops);
 
 	return droid_lkm_userns_proc_splice_alias(inode, dentry);
 }
@@ -727,6 +787,14 @@ int droid_lkm_userns_proc_init(void)
 	ret = droid_lkm_userns_proc_resolve();
 	if (ret)
 		return ret;
+
+	if (safe_read(&droid_lkm_userns_proc_dops,
+		      droid_lkm_userns_proc_dentry_ops,
+		      sizeof(droid_lkm_userns_proc_dops))) {
+		droid_lkm_misc_warn("id map files: pid_dentry_operations unreadable\n");
+		return -EFAULT;
+	}
+	droid_lkm_userns_proc_dops.d_revalidate = droid_lkm_userns_proc_revalidate;
 
 	tgid_iops = (struct inode_operations *)droid_lkm_misc_sym(
 		"proc_tgid_base_inode_operations");

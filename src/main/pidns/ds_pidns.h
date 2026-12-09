@@ -45,6 +45,8 @@ struct user_namespace;
 struct pid_namespace *droid_lkm_pidns_create(struct pid_namespace *parent);
 struct pid_namespace *droid_lkm_pidns_create_for(struct pid_namespace *parent,
 						 struct user_namespace *user_ns);
+void droid_lkm_pidns_rebind_user_ns(struct pid_namespace *ns,
+				    struct user_namespace *user_ns);
 
 struct pid_namespace *droid_lkm_pidns_create_for_current(void);
 

@@ -22,6 +22,7 @@
 #include <linux/mutex.h>
 #include <linux/workqueue.h>
 
+#include "core.h"
 #include "ds.h"
 #include "ds_caps.h"
 #include "ds_shapes.h"
@@ -74,10 +75,12 @@ static struct workqueue_struct *droid_lkm_ipcns_wq;
 static bool droid_lkm_ipcns_wq_open;
 static struct ds_hook droid_lkm_copy_ipcs_hook;
 static struct ds_hook droid_lkm_put_ipcns_hook;
+static struct ds_hook droid_lkm_ipcns_ops_put_hook;
 static struct ipc_namespace *(*droid_lkm_copy_ipcs_orig)(
 	unsigned long flags, struct user_namespace *user_ns,
 	struct ipc_namespace *old_ns);
 static void (*droid_lkm_put_ipcns_orig)(struct ipc_namespace *ns);
+static void (*droid_lkm_ipcns_ops_put_orig)(struct ns_common *ns);
 
 static const struct proc_ns_operations *droid_lkm_ipcns_neutral_ops;
 
@@ -196,6 +199,33 @@ droid_lkm_ipcns_detach_user_ns(struct ipc_namespace *ns)
 
 	old_uns = xchg(field, init_uns);
 	return (old_uns && old_uns != init_uns) ? old_uns : NULL;
+}
+
+void droid_lkm_ipcns_rebind_user_ns(struct ipc_namespace *ns,
+				    struct user_namespace *user_ns)
+{
+	struct user_namespace **field;
+	struct user_namespace *init_uns = droid_lkm_ks.init_user_ns;
+	struct user_namespace *held, *old_uns;
+
+	if (!ns || !user_ns || user_ns == init_uns)
+		return;
+	if (droid_lkm_ipcns_kernel_owned &&
+	    !droid_lkm_layout_ok(DROID_LKM_F_IPC_NS_USER_NS))
+		return;
+
+	field = (struct user_namespace **)droid_lkm_ipcns_field(
+		ns, DROID_LKM_F_IPC_NS_USER_NS);
+	if (READ_ONCE(*field) == user_ns)
+		return;
+
+	held = droid_lkm_userns_hold(user_ns);
+	if (!held || held == init_uns)
+		return;
+
+	old_uns = xchg(field, held);
+	if (old_uns && old_uns != init_uns)
+		droid_lkm_userns_drop(old_uns);
 }
 
 static void droid_lkm_ipcns_retire_kernel(struct ipc_namespace *ns)
@@ -382,6 +412,29 @@ droid_lkm_put_ipcns_wrap(struct ipc_namespace *ns)
 	ds_hook_leave(&droid_lkm_put_ipcns_hook);
 
 	droid_lkm_ipcns_maybe_retire(ns);
+}
+
+/*
+ * Clang ThinLTO on 6.1+ inlines put_ipc_ns() into same-TU ipcns_put()
+ * (ipcns_operations.put). Covering the nsfs vtable slot alongside put_ipc_ns()
+ * ensures pinned /proc/<pid>/ns/ipc fds that outlive their task still trigger
+ * idempotent retirement and userns refcount release on close().
+ */
+DROID_LKM_ENTRY __nocfi noinline void
+droid_lkm_ipcns_ops_put_wrap(struct ns_common *ns)
+{
+	struct ipc_namespace *ipc = NULL;
+
+	if (ns && droid_lkm_layout_ok(DROID_LKM_F_IPC_NS_NS))
+		ipc = (struct ipc_namespace *)((char *)ns -
+					       droid_lkm_ipcns_off(
+						       DROID_LKM_F_IPC_NS_NS));
+
+	ds_hook_call_orig(&droid_lkm_ipcns_ops_put_hook,
+			  droid_lkm_ipcns_ops_put_orig)(ns);
+	ds_hook_leave(&droid_lkm_ipcns_ops_put_hook);
+
+	droid_lkm_ipcns_maybe_retire(ipc);
 }
 
 __nocfi noinline struct ipc_namespace *
@@ -637,6 +690,7 @@ static int droid_lkm_ipcns_install(struct nsset *nsset, struct ns_common *new)
 {
 	struct nsproxy *nsproxy = nsset->nsproxy;
 	struct ipc_namespace *ns = to_ipc_ns(new);
+	struct ipc_namespace *old;
 
 	droid_lkm_dbg("setns(ipc): %s[%d] -> ns=%p\n",
 	       droid_lkm_task_comm(current), droid_lkm_task_pid(current), ns);
@@ -646,7 +700,14 @@ static int droid_lkm_ipcns_install(struct nsset *nsset, struct ns_common *new)
 	    !ns_capable(nsset->cred->user_ns, CAP_SYS_ADMIN))
 		return -EPERM;
 
-	droid_lkm_nsproxy_set_ipc_ns(nsproxy, ns);
+	old = droid_lkm_nsproxy_ipc_ns(nsproxy);
+	if (old != ns) {
+		if (droid_lkm_ipcns_is_ours(ns))
+			droid_lkm_ipcns_get(ns);
+		droid_lkm_nsproxy_set_ipc_ns(nsproxy, ns);
+		if (droid_lkm_ipcns_is_ours(old))
+			droid_lkm_ipcns_put(old);
+	}
 	return 0;
 }
 
@@ -887,6 +948,29 @@ int droid_lkm_ipcns_init(void)
 			droid_lkm_ipcns_exit();
 			return err;
 		}
+		{
+			struct proc_ns_operations *kops =
+				(struct proc_ns_operations *)droid_lkm_sym(
+					"ipcns_operations");
+			struct proc_ns_operations ops_copy;
+			char name_buf[8] = { };
+
+			if (kops &&
+			    !safe_read(&ops_copy, kops, sizeof(ops_copy)) &&
+			    ops_copy.name &&
+			    !safe_read(name_buf, ops_copy.name, 4) &&
+			    !memcmp(name_buf, "ipc", 3) && ops_copy.put &&
+			    ds_hook_install_slot_guard(
+				    &droid_lkm_ipcns_ops_put_hook,
+				    (void **)&kops->put,
+				    droid_lkm_ipcns_ops_put_wrap,
+				    "ipcns_put",
+				    "droid_lkm_ipcns_ops_put_wrap",
+				    DS_HOOK_GUARD_CALLER,
+				    (void **)&droid_lkm_ipcns_ops_put_orig)) {
+				droid_lkm_warn("ipcns_operations.put slot hook unavailable, relying on put_ipc_ns\n");
+			}
+		}
 		err = ds_hook_install_guard(&droid_lkm_copy_ipcs_hook, "copy_ipcs",
 					     "droid_lkm_copy_ipcs_wrap",
 					     DS_HOOK_GUARD_CALLER,
@@ -912,6 +996,9 @@ __nocfi noinline void droid_lkm_ipcns_exit(void)
 	if (droid_lkm_copy_ipcs_hook.live &&
 	    !ds_hook_remove(&droid_lkm_copy_ipcs_hook))
 		WRITE_ONCE(droid_lkm_copy_ipcs_orig, NULL);
+	if (droid_lkm_ipcns_ops_put_hook.live &&
+	    !ds_hook_remove(&droid_lkm_ipcns_ops_put_hook))
+		WRITE_ONCE(droid_lkm_ipcns_ops_put_orig, NULL);
 	if (droid_lkm_put_ipcns_hook.live &&
 	    !ds_hook_remove(&droid_lkm_put_ipcns_hook))
 		WRITE_ONCE(droid_lkm_put_ipcns_orig, NULL);
