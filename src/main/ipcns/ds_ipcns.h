@@ -25,6 +25,7 @@ struct ipc_namespace *droid_lkm_ipcns_create(void);
 struct ipc_namespace *droid_lkm_ipcns_create_for(struct user_namespace *user_ns);
 
 struct ipc_namespace *droid_lkm_ipcns_get(struct ipc_namespace *ns);
+struct ipc_namespace *droid_lkm_ipcns_get_not_zero(struct ipc_namespace *ns);
 void droid_lkm_ipcns_put(struct ipc_namespace *ns);
 
 bool droid_lkm_ipcns_is_ours(struct ipc_namespace *ns);
