@@ -266,9 +266,7 @@ static int droid_lkm_ipcns_adopt_kernel(struct ipc_namespace *ns,
 	droid_lkm_ipcns_trace("adopt", ns);
 
 	if (droid_lkm_caps.sysvipc.owner == DROID_LKM_MODULE) {
-		err = msg_init_ns(ns);
-		if (err)
-			goto out_free;
+		ds_msg_init_ns(ns);
 		sem_init_ns(ns);
 		shm_init_ns(ns);
 	}
@@ -310,7 +308,6 @@ static int droid_lkm_ipcns_adopt_kernel(struct ipc_namespace *ns,
 
 out_retire:
 	droid_lkm_ipcns_retire_kernel(ns);
-out_free:
 	droid_lkm_userns_drop(droid_lkm_ipcns_detach_user_ns(ns));
 	kfree(e);
 	return err;
@@ -440,9 +437,7 @@ droid_lkm_ipcns_create_for(struct user_namespace *user_ns)
 	droid_lkm_ipcns_trace("create", ns);
 	droid_lkm_ns_ptr(ns, DROID_LKM_F_IPC_NS_UCOUNTS, struct ucounts) = NULL;
 
-	err = msg_init_ns(ns);
-	if (err)
-		goto out_inum;
+	ds_msg_init_ns(ns);
 	sem_init_ns(ns);
 	shm_init_ns(ns);
 
@@ -485,9 +480,6 @@ droid_lkm_ipcns_create_for(struct user_namespace *user_ns)
 out_ids:
 	ds_free_ipc_ns(ns);
 	return ERR_PTR(err);
-out_inum:
-	droid_lkm_userns_drop(droid_lkm_ipcns_detach_user_ns(ns));
-	droid_lkm_ks.proc_free_inum(ns->ns.inum);
 out_free:
 	kfree(ns);
 	return ERR_PTR(err);
@@ -850,7 +842,7 @@ int droid_lkm_ipcns_init(void)
 	 * initialising an ids array twice trips __list_add_valid
 	 */
 	if (droid_lkm_caps.sysvipc.owner != DROID_LKM_KERNEL) {
-		msg_init_ns(droid_lkm_ipcns_host);
+		ds_msg_init_ns(droid_lkm_ipcns_host);
 		sem_init_ns(droid_lkm_ipcns_host);
 		shm_init_ns(droid_lkm_ipcns_host);
 	}
