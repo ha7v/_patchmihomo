@@ -416,11 +416,17 @@ static __nocfi noinline struct inode *mqueue_get_inode(struct super_block *sb,
 			spin_unlock(&mq_lock);
 		}
 	} else if (S_ISDIR(mode)) {
+		static const struct file_operations mq_fallback_dir_fops = {
+			.llseek = noop_llseek,
+		};
+
 		inc_nlink(inode);
 		/* Some things misbehave if size == 0 on a directory */
 		inode->i_size = 2 * DIRENT_SIZE;
 		inode->i_op = &mqueue_dir_inode_operations;
-		inode->i_fop = &simple_dir_operations;
+		inode->i_fop = droid_lkm_ks.simple_dir_operations ?
+				       droid_lkm_ks.simple_dir_operations :
+				       &mq_fallback_dir_fops;
 	}
 
 	return inode;
@@ -1885,6 +1891,7 @@ out_filesystem:
 	unregister_filesystem(&mqueue_fs_type);
 	droid_lkm_mqueue_shim_retract();
 out_kmem:
+	rcu_barrier();
 	kmem_cache_destroy(mqueue_inode_cachep);
 	return error;
 }
@@ -1893,5 +1900,6 @@ void droid_lkm_mqueue_fs_exit(void)
 {
 	droid_lkm_retire_mq_sysctls(droid_lkm_ipcns_host_ns());
 	unregister_filesystem(&mqueue_fs_type);
+	rcu_barrier();
 	kmem_cache_destroy(mqueue_inode_cachep);
 }

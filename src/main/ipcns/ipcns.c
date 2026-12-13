@@ -384,7 +384,7 @@ droid_lkm_copy_ipcs_wrap(unsigned long flags, struct user_namespace *user_ns,
 	    droid_lkm_ipcns_wq) {
 		bool entered;
 
-		flush_workqueue(droid_lkm_ipcns_wq);
+		droid_lkm_flush_workqueue(droid_lkm_ipcns_wq);
 		entered = ds_hook_enter(&droid_lkm_copy_ipcs_hook);
 		ns = ds_hook_call_orig(&droid_lkm_copy_ipcs_hook,
 				       droid_lkm_copy_ipcs_orig)(flags, user_ns,
@@ -415,10 +415,10 @@ droid_lkm_put_ipcns_wrap(struct ipc_namespace *ns)
 }
 
 /*
- * Clang ThinLTO on 6.1+ inlines put_ipc_ns() into same-TU ipcns_put()
+ * Clang ThinLTO on 6.1+ can inline put_ipc_ns() into same-TU ipcns_put()
  * (ipcns_operations.put). Covering the nsfs vtable slot alongside put_ipc_ns()
- * ensures pinned /proc/<pid>/ns/ipc fds that outlive their task still trigger
- * idempotent retirement and userns refcount release on close().
+ * ensures pinned /proc/<pid>/ns/ipc fds that outlive their task still retire
+ * cleanly on close().
  */
 DROID_LKM_ENTRY __nocfi noinline void
 droid_lkm_ipcns_ops_put_wrap(struct ns_common *ns)
@@ -930,7 +930,8 @@ int droid_lkm_ipcns_init(void)
 			return -ENODATA;
 		}
 		droid_lkm_ipcns_wq =
-			alloc_workqueue("droid_lkm_ipcns", WQ_UNBOUND, 0);
+			droid_lkm_alloc_workqueue("droid_lkm_ipcns",
+						  WQ_UNBOUND, 0);
 		if (!droid_lkm_ipcns_wq) {
 			droid_lkm_ipcns_exit();
 			return -ENOMEM;
@@ -1009,7 +1010,7 @@ __nocfi noinline void droid_lkm_ipcns_exit(void)
 
 	if (droid_lkm_ipcns_wq) {
 		synchronize_rcu();
-		flush_workqueue(droid_lkm_ipcns_wq);
+		droid_lkm_flush_workqueue(droid_lkm_ipcns_wq);
 		destroy_workqueue(droid_lkm_ipcns_wq);
 		droid_lkm_ipcns_wq = NULL;
 	}
@@ -1083,6 +1084,9 @@ __nocfi noinline void droid_lkm_ipcns_exit(void)
 		kfree(e);
 	}
 
-	if (leaked)
+	rcu_barrier();
+
+	if (leaked) {
 		droid_lkm_warn("%d ipcns leaked on unload\n", leaked);
+	}
 }

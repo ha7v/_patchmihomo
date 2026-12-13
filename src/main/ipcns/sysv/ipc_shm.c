@@ -53,6 +53,7 @@
 #include <linux/uaccess.h>
 
 #include "ipc_util.h"
+#include "ds_ksym.h"
 
 /*
  * SHM_LOCK accounts RLIMIT_MEMLOCK against the caller, and the object it uses
@@ -1718,7 +1719,7 @@ long droid_lkm_do_shmat(int shmid, char __user *shmaddr, int shmflg,
 	if (err)
 		goto out_fput;
 
-	if (mmap_write_lock_killable(droid_lkm_task_mm(current))) {
+	if (droid_lkm_mmap_write_lock_killable(droid_lkm_task_mm(current))) {
 		err = -EINTR;
 		goto out_fput;
 	}
@@ -1728,8 +1729,8 @@ long droid_lkm_do_shmat(int shmid, char __user *shmaddr, int shmflg,
 		if (addr + size < addr)
 			goto invalid;
 
-		if (find_vma_intersection(droid_lkm_task_mm(current),
-					     addr, addr + size))
+		if (droid_lkm_find_vma_intersection(droid_lkm_task_mm(current),
+						   addr, addr + size))
 			goto invalid;
 	}
 
@@ -1739,7 +1740,7 @@ long droid_lkm_do_shmat(int shmid, char __user *shmaddr, int shmflg,
 	if (IS_ERR_VALUE(addr))
 		err = (long)addr;
 invalid:
-	mmap_write_unlock(droid_lkm_task_mm(current));
+	droid_lkm_mmap_write_unlock(droid_lkm_task_mm(current));
 	if (populate)
 		mm_populate(addr, populate);
 
@@ -1813,7 +1814,7 @@ long ksys_shmdt(char __user *shmaddr)
 	if (addr & ~PAGE_MASK)
 		return retval;
 
-	if (mmap_write_lock_killable(mm))
+	if (droid_lkm_mmap_write_lock_killable(mm))
 		return -EINTR;
 
 	/*
@@ -1839,7 +1840,8 @@ long ksys_shmdt(char __user *shmaddr)
 	 */
 
 #ifdef CONFIG_MMU
-	for (vma = find_vma(mm, addr); vma; vma = find_vma(mm, vma->vm_end)) {
+	for (vma = droid_lkm_find_vma(mm, addr); vma;
+	     vma = droid_lkm_find_vma(mm, vma->vm_end)) {
 		/*
 		 * Check if the starting address would match, i.e. it's
 		 * a fragment created by mprotect() and/or munmap(), or it
@@ -1865,7 +1867,7 @@ long ksys_shmdt(char __user *shmaddr)
 			 * searching for matching vma's.
 			 */
 			retval = 0;
-			vma = find_vma(mm, vma->vm_end);
+			vma = droid_lkm_find_vma(mm, vma->vm_end);
 			break;
 		}
 	}
@@ -1886,7 +1888,7 @@ long ksys_shmdt(char __user *shmaddr)
 			droid_lkm_munmap_locked(mm, vma->vm_start, vend, NULL);
 		}
 
-		vma = find_vma(mm, vend);
+		vma = droid_lkm_find_vma(mm, vend);
 	}
 
 #else	/* CONFIG_MMU */
@@ -1901,7 +1903,7 @@ long ksys_shmdt(char __user *shmaddr)
 
 #endif
 
-	mmap_write_unlock(mm);
+	droid_lkm_mmap_write_unlock(mm);
 	return retval;
 }
 

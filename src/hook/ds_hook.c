@@ -4,6 +4,7 @@
  */
 
 #include <linux/gfp.h>
+#include <linux/kallsyms.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -37,14 +38,19 @@ module_param_named(degrade, ds_hook_degrade, bool, 0444);
 MODULE_PARM_DESC(degrade,
 	"1 keeps running when a container critical hook cannot install, 0 refuses the load");
 
+static bool ds_hook_nosafe;
+module_param_named(nosafe, ds_hook_nosafe, bool, 0444);
+MODULE_PARM_DESC(nosafe,
+	"1 bypasses inline/kprobe safety prechecks and disables implicit fallback");
+
 /*
  * every text write goes through the kernel's own patch primitive: the module
  * fixmap writer faults on the MTK device, so it is not offered at all
  */
 void ds_hook_policy_apply(void)
 {
-	ds_hook_info("policy: route=%u degrade=%d\n", ds_hook_mode,
-		     ds_hook_degrade);
+	ds_hook_info("policy: route=%u degrade=%d nosafe=%d\n", ds_hook_mode,
+		     ds_hook_degrade, ds_hook_nosafe);
 }
 
 const char *ds_hook_route_name(enum ds_hook_route route)
@@ -123,16 +129,49 @@ static void ds_hook_on_orig(unsigned long orig, void *arg)
 	ds_hook_publish_orig(h, h ? h->orig_slot : NULL, orig);
 }
 
+static u32 ds_hook_effective_flags(u32 flags)
+{
+	if (ds_hook_nosafe) {
+		flags |= DS_HOOK_F_NOSAFE | DS_HOOK_F_NO_FALLBACK;
+	}
+	return flags;
+}
+
+static u32 ds_hook_to_hk_flags(u32 flags)
+{
+	u32 out = 0;
+
+	if (flags & DS_HOOK_F_ALLOW_PAC) {
+		out |= HK_HOOK_F_ALLOW_PAC;
+	}
+	if (flags & DS_HOOK_F_NO_FALLBACK) {
+		out |= HK_HOOK_F_NO_FALLBACK;
+	}
+	if (flags & DS_HOOK_F_NOSAFE_ENTRY) {
+		out |= HK_HOOK_F_NOSAFE_ENTRY;
+	}
+	if (flags & DS_HOOK_F_NOSAFE_WRITE) {
+		out |= HK_HOOK_F_NOSAFE_WRITE;
+	}
+	if (flags & DS_HOOK_F_NOSAFE_PROBE) {
+		out |= HK_HOOK_F_NOSAFE_PROBE;
+	}
+	return out;
+}
+
 static int ds_hook_route_install(struct ds_hook *h, const char *sym,
 				 const char *wrap, enum ds_hook_route route,
-				 enum ds_hook_guard guard, void **orig)
+				 enum ds_hook_guard guard, u32 flags,
+				 void **orig)
 {
 	struct hk_hook_cfg cfg = HK_HOOK_CFG_INIT;
 	unsigned long addr = hk_resolve(sym);
+	u32 hk_flags = ds_hook_to_hk_flags(flags);
 	int ret;
 
-	if (!addr)
+	if (!addr) {
 		return -ENODATA;
+	}
 
 	memset(&h->hook, 0, sizeof(h->hook));
 	cfg.name = sym;
@@ -142,12 +181,14 @@ static int ds_hook_route_install(struct ds_hook *h, const char *sym,
 	if (route == DS_HOOK_TEXT) {
 		cfg.mode = HK_HOOK_INLINE;
 		cfg.ret_mode = HK_INLINE_RET_X17;
+		cfg.flags = hk_flags | HK_HOOK_F_NO_FALLBACK;
 		ds_hook_publish_orig(h, orig, 0);
 	} else {
 		cfg.mode = HK_HOOK_KPROBE;
 		cfg.adjust = hk_kprobe_adjust_pad;
-		cfg.flags = guard == DS_HOOK_GUARD_CALLER ?
-			    HK_HOOK_F_CALLER_GUARD : HK_HOOK_F_TASK_GUARD;
+		cfg.flags = hk_flags | HK_HOOK_F_NO_FALLBACK |
+			    (guard == DS_HOOK_GUARD_CALLER ?
+			     HK_HOOK_F_CALLER_GUARD : HK_HOOK_F_TASK_GUARD);
 		// publish target before register_kprobe arms the breakpoint
 		ds_hook_publish_orig(h, orig, addr);
 	}
@@ -172,24 +213,27 @@ static int ds_hook_route_install(struct ds_hook *h, const char *sym,
 	return 0;
 }
 
-static enum ds_hook_route ds_hook_pick(unsigned long addr)
+static enum ds_hook_route ds_hook_pick(unsigned long addr, u32 flags)
 {
 	struct hk_inspect_info info = HK_INSPECT_INIT;
 
 	if (hk_inspect(NULL, addr, HK_INSPECT_F_ROUTE | HK_INSPECT_F_KPROBE,
-		       &info))
+		       &info)) {
 		return DS_HOOK_NONE;
-	if (info.route_ok &&
+	}
+	if ((info.route_ok || (flags & DS_HOOK_F_NOSAFE_WRITE)) &&
 	    (info.route.kind == HK_VA_IMAGE_TEXT ||
-	     info.route.kind == HK_VA_VMALLOC))
+	     info.route.kind == HK_VA_VMALLOC)) {
 		return DS_HOOK_TEXT;
-	if (info.kp_state == HK_KPROBE_OK)
+	}
+	if (info.kp_state == HK_KPROBE_OK || (flags & DS_HOOK_F_NOSAFE_PROBE)) {
 		return DS_HOOK_KPROBE;
+	}
 	return DS_HOOK_NONE;
 }
 
 static int ds_hook_auto(struct ds_hook *h, const char *sym, const char *wrap,
-			enum ds_hook_guard guard, void **orig)
+			enum ds_hook_guard guard, u32 flags, void **orig)
 {
 	unsigned long addr = hk_resolve(sym);
 	enum ds_hook_route route;
@@ -199,57 +243,71 @@ static int ds_hook_auto(struct ds_hook *h, const char *sym, const char *wrap,
 		ds_hook_warn("hook %s: unresolved symbol\n", sym);
 		return -ENODATA;
 	}
-	route = ds_hook_pick(addr);
+	route = ds_hook_pick(addr, flags);
 	if (route == DS_HOOK_NONE) {
 		ds_hook_warn("hook %s: no route took it (%d)\n", sym,
 			     -EOPNOTSUPP);
 		return -EOPNOTSUPP;
 	}
 
-	ret = ds_hook_route_install(h, sym, wrap, route, guard, orig);
-	if (ret && route == DS_HOOK_TEXT)
+	ret = ds_hook_route_install(h, sym, wrap, route, guard, flags, orig);
+	if (ret && route == DS_HOOK_TEXT && !(flags & DS_HOOK_F_NO_FALLBACK)) {
 		ret = ds_hook_route_install(h, sym, wrap, DS_HOOK_KPROBE,
-					    guard, orig);
-	if (ret)
+					    guard, flags, orig);
+	}
+	if (ret) {
 		ds_hook_warn("hook %s: no route took it (%d)\n", sym, ret);
+	}
 	return ret;
 }
 
-int ds_hook_install_guard(struct ds_hook *h, const char *sym, const char *wrap,
-			  enum ds_hook_guard guard, void **orig)
+int ds_hook_install_guard_flags(struct ds_hook *h, const char *sym,
+				const char *wrap, enum ds_hook_guard guard,
+				u32 flags, void **orig)
 {
+	u32 eff = ds_hook_effective_flags(flags);
 	int ret;
 
-	if (!h || !sym || !wrap)
+	if (!h || !sym || !wrap) {
 		return -EINVAL;
-	if (guard != DS_HOOK_GUARD_TASK && guard != DS_HOOK_GUARD_CALLER)
+	}
+	if (guard != DS_HOOK_GUARD_TASK && guard != DS_HOOK_GUARD_CALLER) {
 		return -EINVAL;
-	if (h->tracked)
+	}
+	if (h->tracked) {
 		return -EALREADY;
+	}
 	memset(h, 0, sizeof(*h));
 	h->name = sym;
 
 	switch (ds_hook_mode) {
 	case DS_HOOK_KPROBE_ONLY:
 		ret = ds_hook_route_install(h, sym, wrap, DS_HOOK_KPROBE,
-					    guard, orig);
+					    guard, eff, orig);
 		break;
 	case DS_HOOK_TEXT_ONLY:
 		ret = ds_hook_route_install(h, sym, wrap, DS_HOOK_TEXT, guard,
-					    orig);
+					    eff | DS_HOOK_F_ALLOW_PAC, orig);
 		break;
 	default:
-		ret = ds_hook_auto(h, sym, wrap, guard, orig);
+		ret = ds_hook_auto(h, sym, wrap, guard, eff, orig);
 		break;
 	}
 
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 
 	ds_hook_track(h);
 	ds_hook_info("hook %s on the %s route (entry 0x%016lx orig 0x%016lx)\n",
 		     sym, ds_hook_route_name(h->route), h->addr, h->orig);
 	return 0;
+}
+
+int ds_hook_install_guard(struct ds_hook *h, const char *sym, const char *wrap,
+			  enum ds_hook_guard guard, void **orig)
+{
+	return ds_hook_install_guard_flags(h, sym, wrap, guard, 0, orig);
 }
 
 int ds_hook_install(struct ds_hook *h, const char *sym, const char *wrap,
@@ -282,7 +340,9 @@ int ds_hook_install_text(struct ds_hook *h, const char *sym, const char *wrap,
 	}
 
 	ret = ds_hook_route_install(h, sym, wrap, DS_HOOK_TEXT,
-				    DS_HOOK_GUARD_TASK, orig);
+				    DS_HOOK_GUARD_TASK,
+				    ds_hook_effective_flags(DS_HOOK_F_ALLOW_PAC),
+				    orig);
 	if (ret) {
 		ds_hook_warn("hook %s: text route failed %d\n", sym, ret);
 		return ret;
@@ -311,7 +371,8 @@ int ds_hook_install_kprobe_guard(struct ds_hook *h, const char *sym,
 	memset(h, 0, sizeof(*h));
 	h->name = sym;
 
-	ret = ds_hook_route_install(h, sym, wrap, DS_HOOK_KPROBE, guard, orig);
+	ret = ds_hook_route_install(h, sym, wrap, DS_HOOK_KPROBE, guard,
+				    ds_hook_effective_flags(0), orig);
 	if (ret) {
 		ds_hook_warn("hook %s: kprobe route failed %d\n", sym, ret);
 		return ret;
@@ -330,6 +391,21 @@ int ds_hook_install_kprobe(struct ds_hook *h, const char *sym,
 					    orig);
 }
 
+static bool ds_hook_slot_expected(const char *sym, unsigned long expected,
+				  unsigned long old)
+{
+	char jt[KSYM_NAME_LEN];
+
+	if (!expected || old == expected) {
+		return true;
+	}
+	if (snprintf(jt, sizeof(jt), "%s.cfi_jt", sym) < sizeof(jt) &&
+	    hk_resolve(jt) == old) {
+		return true;
+	}
+	return false;
+}
+
 int ds_hook_install_slot_guard(struct ds_hook *h, void **slot, const void *repl,
 			       const char *sym, const char *wrap,
 			       enum ds_hook_guard guard, void **orig)
@@ -338,16 +414,27 @@ int ds_hook_install_slot_guard(struct ds_hook *h, void **slot, const void *repl,
 	unsigned long old, expected, field;
 	int ret;
 
-	if (!h || !slot || !repl || !sym || !wrap)
+	if (!h || !sym || !wrap) {
 		return -EINVAL;
-	if (guard != DS_HOOK_GUARD_TASK && guard != DS_HOOK_GUARD_CALLER)
+	}
+	if (guard != DS_HOOK_GUARD_TASK && guard != DS_HOOK_GUARD_CALLER) {
 		return -EINVAL;
-	if (h->tracked)
+	}
+	if (h->tracked) {
 		return -EALREADY;
+	}
+
+	expected = hk_resolve(sym);
+	if (ds_hook_mode == DS_HOOK_KPROBE_ONLY && expected) {
+		return ds_hook_install_guard(h, sym, wrap, guard, orig);
+	}
+	if (!slot || !repl) {
+		return ds_hook_install_guard(h, sym, wrap, guard, orig);
+	}
+
 	/* the old value has to be read before the write replaces it */
 	old = READ_ONCE(*(unsigned long *)slot);
-	expected = hk_resolve(sym);
-	if (expected && old != expected) {
+	if (!ds_hook_slot_expected(sym, expected, old)) {
 		ds_hook_warn("hook %s: slot holds 0x%016lx, expected 0x%016lx, trying the entry routes\n",
 			     sym, old, expected);
 		return ds_hook_install_guard(h, sym, wrap, guard, orig);
@@ -379,13 +466,16 @@ int ds_hook_install_slot_guard(struct ds_hook *h, void **slot, const void *repl,
 		     sym, ret, field, hk_va_level(field), hk_va_writable(field),
 		     hk_va_to_pa(field));
 
+	ds_hook_publish_orig(h, orig, 0);
+	memset(h, 0, sizeof(*h));
 	return ds_hook_install_guard(h, sym, wrap, guard, orig);
 }
 
 int ds_hook_install_slot(struct ds_hook *h, void **slot, const void *repl,
 			 const char *sym, const char *wrap, void **orig)
 {
-	return ds_hook_install_slot_guard(h, slot, repl, sym, wrap, DS_HOOK_GUARD_TASK, orig);
+	return ds_hook_install_slot_guard(h, slot, repl, sym, wrap,
+					  DS_HOOK_GUARD_TASK, orig);
 }
 
 int ds_hook_install_critical_guard(struct ds_hook *h, const char *sym,
@@ -394,8 +484,9 @@ int ds_hook_install_critical_guard(struct ds_hook *h, const char *sym,
 {
 	int ret = ds_hook_install_guard(h, sym, wrap, guard, orig);
 
-	if (ret)
+	if (ret) {
 		ds_hook_critical_missing = true;
+	}
 	return ret;
 }
 
@@ -406,15 +497,26 @@ int ds_hook_install_critical(struct ds_hook *h, const char *sym,
 					      orig);
 }
 
+int ds_hook_install_slot_critical_guard(struct ds_hook *h, void **slot,
+					const void *repl, const char *sym,
+					const char *wrap,
+					enum ds_hook_guard guard, void **orig)
+{
+	int ret = ds_hook_install_slot_guard(h, slot, repl, sym, wrap, guard,
+					     orig);
+
+	if (ret) {
+		ds_hook_critical_missing = true;
+	}
+	return ret;
+}
+
 int ds_hook_install_slot_critical(struct ds_hook *h, void **slot,
 				  const void *repl, const char *sym,
 				  const char *wrap, void **orig)
 {
-	int ret = ds_hook_install_slot(h, slot, repl, sym, wrap, orig);
-
-	if (ret)
-		ds_hook_critical_missing = true;
-	return ret;
+	return ds_hook_install_slot_critical_guard(h, slot, repl, sym, wrap,
+						   DS_HOOK_GUARD_TASK, orig);
 }
 
 bool ds_hook_critical_ok(void)
@@ -427,10 +529,16 @@ bool ds_hook_degrade_enabled(void)
 	return ds_hook_degrade;
 }
 
+bool ds_hook_nosafe_enabled(void)
+{
+	return ds_hook_nosafe;
+}
+
 bool ds_hook_enter(struct ds_hook *h)
 {
-	if (!h || !READ_ONCE(h->live) || !ds_hook_needs_task_guard(h))
+	if (!h || !READ_ONCE(h->live) || !ds_hook_needs_task_guard(h)) {
 		return false;
+	}
 	return hk_hook_enter(&h->hook);
 }
 

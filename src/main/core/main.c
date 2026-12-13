@@ -102,6 +102,7 @@ static unsigned long __nocfi droid_lkm_hk_resolve(const char *name)
  */
 static struct hk_env droid_lkm_hk_env = {
 	.size = sizeof(droid_lkm_hk_env),
+	.flags = HK_ENV_F_LM_DIRECT,
 	.resolve = droid_lkm_hk_resolve,
 	.write = hk_write_kernel,
 };
@@ -269,4 +270,4 @@ module_exit(droid_lkm_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Droidspaces kernel feature shim for stock GKI");
 MODULE_AUTHOR("dere3046");
-MODULE_VERSION("2.0.4");
+MODULE_VERSION("2.0.5");
