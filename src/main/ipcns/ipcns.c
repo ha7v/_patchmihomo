@@ -201,33 +201,6 @@ droid_lkm_ipcns_detach_user_ns(struct ipc_namespace *ns)
 	return (old_uns && old_uns != init_uns) ? old_uns : NULL;
 }
 
-void droid_lkm_ipcns_rebind_user_ns(struct ipc_namespace *ns,
-				    struct user_namespace *user_ns)
-{
-	struct user_namespace **field;
-	struct user_namespace *init_uns = droid_lkm_ks.init_user_ns;
-	struct user_namespace *held, *old_uns;
-
-	if (!ns || !user_ns || user_ns == init_uns)
-		return;
-	if (droid_lkm_ipcns_kernel_owned &&
-	    !droid_lkm_layout_ok(DROID_LKM_F_IPC_NS_USER_NS))
-		return;
-
-	field = (struct user_namespace **)droid_lkm_ipcns_field(
-		ns, DROID_LKM_F_IPC_NS_USER_NS);
-	if (READ_ONCE(*field) == user_ns)
-		return;
-
-	held = droid_lkm_userns_hold(user_ns);
-	if (!held || held == init_uns)
-		return;
-
-	old_uns = xchg(field, held);
-	if (old_uns && old_uns != init_uns)
-		droid_lkm_userns_drop(old_uns);
-}
-
 static void droid_lkm_ipcns_retire_kernel(struct ipc_namespace *ns)
 {
 	if (droid_lkm_caps.sysvipc.owner == DROID_LKM_MODULE) {

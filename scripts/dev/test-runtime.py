@@ -86,7 +86,6 @@ O_CREAT = 0o100
 O_EXCL = 0o200
 O_NONBLOCK = 0o4000
 
-PROT_READ = 1
 
 
 class Sembuf(ctypes.Structure):
@@ -290,7 +289,7 @@ def run_in_raw_clone(
         os.close(r_fd)
         return "FAIL", f"syscall failed: errno={err} ({os.strerror(err)})", pid, err
 
-    # Verify clone3 restored userland clone_args.flags after kernel call
+    # clone_args is an input buffer.
     flags_corrupted = use_clone3 and cargs is not None and cargs.flags != orig_flags
 
     deadline = time.monotonic() + timeout
@@ -699,9 +698,7 @@ def test_pid_ns_reaper_cleanup() -> Tuple[str, str]:
 
 
 def test_clone_and_clone3_ns(include_fault_inject: bool = False) -> Tuple[str, str]:
-    """Exercise ds_slot.c droid_lkm_sys_clone, droid_lkm_sys_clone3, cn_wrap, cnn_wrap,
-    invalid flag rejection, and (in stress mode) read-only clone3 uargs EFAULT rollback
-    + nested clone(CLONE_NEWPID) inside a private IPC NS."""
+    """Check child ownership, flag validation and the clone3 input-only ABI."""
     if os.geteuid() != 0:
         return "SKIP", "requires root for clone/clone3 CLONE_NEWPID|CLONE_NEWIPC"
 
@@ -736,7 +733,7 @@ def test_clone_and_clone3_ns(include_fault_inject: bool = False) -> Tuple[str, s
             if st1 != "PASS":
                 return "FAIL", f"clone(NEWPID|NEWIPC) failed: {det1}"
 
-            # 2. clone3(CLONE_NEWPID | CLONE_NEWIPC) + verify uargs.flags restored
+            # 2. clone3(CLONE_NEWPID | CLONE_NEWIPC) + verify uargs.flags unchanged
             st2, det2, _, _ = run_in_raw_clone(True, CLONE_NEWPID | CLONE_NEWIPC, verify_ns)
             if st2 != "PASS":
                 return "FAIL", f"clone3(NEWPID|NEWIPC) failed: {det2}"
@@ -754,30 +751,42 @@ def test_clone_and_clone3_ns(include_fault_inject: bool = False) -> Tuple[str, s
             if not include_fault_inject:
                 return "PASS", f"clone({det1}) + clone3({det2}) + EINVAL ok"
 
-            # 4. Read-only clone3 uargs page -> copy_to_user must EFAULT cleanly without corrupting nsproxy
-            mm = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+            # 4. A readable page is sufficient. An inaccessible page must fail.
+            mm = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE)
             cbuf = None
             try:
                 ro_ca = CloneArgs(flags=CLONE_NEWPID | CLONE_NEWIPC, exit_signal=SIGCHLD)
                 mm.write(bytes(ro_ca))
                 cbuf = ctypes.c_char.from_buffer(mm)
                 buf_addr = ctypes.addressof(cbuf)
-                if get_libc().mprotect(ctypes.c_void_p(buf_addr), 4096, PROT_READ) != 0:
+                if get_libc().mprotect(buf_addr, mmap.PAGESIZE, mmap.PROT_READ) != 0:
                     return "FAIL", f"mprotect(PROT_READ) failed: errno={ctypes.get_errno()}"
                 r_ro, e_ro = sys_call(NR_CLONE3, ctypes.c_void_p(buf_addr), ctypes.sizeof(ro_ca))
-                if r_ro >= 0 or e_ro != errno.EFAULT:
-                    return "FAIL", f"clone3(RO uargs) expected EFAULT, got ret={r_ro} errno={e_ro}"
+                if r_ro == 0:
+                    os._exit(0 if verify_ns()[0] == "PASS" else 1)
+                if r_ro < 0:
+                    return "FAIL", f"clone3(RO uargs) failed: errno={e_ro}"
+                if os.waitpid(r_ro, 0)[1] or mm[:ctypes.sizeof(ro_ca)] != bytes(ro_ca):
+                    return "FAIL", "clone3(RO uargs) child or argument mismatch"
+                if get_libc().mprotect(buf_addr, mmap.PAGESIZE, 0) != 0:
+                    return "FAIL", f"mprotect(PROT_NONE) failed: errno={ctypes.get_errno()}"
+                r_bad, e_bad = sys_call(NR_CLONE3, ctypes.c_void_p(buf_addr), ctypes.sizeof(ro_ca))
+                if r_bad == 0:
+                    os._exit(1)
+                if r_bad > 0:
+                    os.waitpid(r_bad, 0)
+                if r_bad >= 0 or e_bad != errno.EFAULT:
+                    return "FAIL", f"clone3(PROT_NONE) expected EFAULT, got ret={r_bad} errno={e_bad}"
             finally:
                 cbuf = None
                 mm.close()
 
             if read_ns_link("pid") != p_pid_ns or read_ns_link("ipc") != p_ipc_ns:
-                return "FAIL", "parent nsproxy changed after clone3(RO uargs) EFAULT rollback!"
+                return "FAIL", "parent nsproxy changed after clone3"
             if read_ns_link("pid_for_children") != p_pid_ns:
-                return "FAIL", "parent pid_for_children leaked after clone3(RO uargs) EFAULT rollback!"
+                return "FAIL", "parent pid_for_children changed after clone3"
 
             # 5. Inside a private IPC NS, clone(CLONE_NEWPID) must keep parent's IPC NS alive after child exits
-            #    (regression test for droid_lkm_clone_ctx_{enter,leave} ipc_ns refcount UAF)
             def priv_ipc_clone_pid() -> Tuple[str, str]:
                 rc, uerr = sys_call(NR_UNSHARE, CLONE_NEWIPC)
                 if rc < 0:
@@ -803,7 +812,7 @@ def test_clone_and_clone3_ns(include_fault_inject: bool = False) -> Tuple[str, s
             if stp != "PASS":
                 return "FAIL", f"private-ipc + clone(NEWPID) refcount test failed: {detp}"
 
-            return "PASS", f"clone({det1}) + clone3({det2}) + EINVAL + RO-uargs EFAULT + priv-ipc refcount ok"
+            return "PASS", f"clone({det1}) + clone3({det2}) + EINVAL + RO-uargs + PROT_NONE + priv-ipc refcount ok"
         finally:
             sys_call(NR_SHMCTL, pshm, IPC_RMID, 0)
 
@@ -811,7 +820,7 @@ def test_clone_and_clone3_ns(include_fault_inject: bool = False) -> Tuple[str, s
 
 
 def test_clone3_stress_and_refcount() -> Tuple[str, str]:
-    """Stress/regression test for clone3 RO-uargs rollback & private-IPC clone(NEWPID) refcount."""
+    """Stress clone3 input page protection and private-IPC clone(NEWPID) refcounts."""
     return test_clone_and_clone3_ns(include_fault_inject=True)
 
 
