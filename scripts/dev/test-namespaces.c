@@ -333,7 +333,10 @@ static void *read_maps(void *data)
 		buf[n] = 0;
 		if (started && !strcmp(buf, new))
 			return NULL;
-		CHECK(!strcmp(buf, old));
+		if (strcmp(buf, old)) {
+			fprintf(stderr, "unexpected map (%zd bytes): [%s]\n", n, buf);
+			_exit(1);
+		}
 		if (!started) {
 			started = true;
 			atomic_fetch_add(&race->readers, 1);
