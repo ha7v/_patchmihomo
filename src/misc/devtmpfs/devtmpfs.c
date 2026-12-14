@@ -147,7 +147,7 @@ static struct droid_lkm_devtmpfs_req *droid_lkm_devtmpfs_requests;
 /* mount setup against teardown, so a release cannot kill the superblock mid mount */
 static DEFINE_MUTEX(droid_lkm_devtmpfs_lock);
 
-static __nocfi noinline struct dentry *droid_lkm_devtmpfs_public_mount(struct file_system_type *fs_type,
+static DROID_LKM_ENTRY __nocfi noinline struct dentry *droid_lkm_devtmpfs_public_mount(struct file_system_type *fs_type,
 						      int flags, const char *dev_name,
 						      void *data)
 {
@@ -191,10 +191,25 @@ static __nocfi noinline struct dentry *droid_lkm_devtmpfs_public_mount(struct fi
 	return root;
 }
 
+/* VFS must see typed module callbacks: kallsyms may return the function
+ * body rather than the canonical Clang CFI jump-table entry.
+ */
+static DROID_LKM_ENTRY __nocfi noinline int
+droid_lkm_devtmpfs_init_fs_context(struct fs_context *fc)
+{
+	return droid_lkm_devtmpfs_ks.shmem_init_fs_context(fc);
+}
+
+static DROID_LKM_ENTRY __nocfi noinline void
+droid_lkm_devtmpfs_kill_sb(struct super_block *sb)
+{
+	droid_lkm_devtmpfs_ks.kill_litter_super(sb);
+}
+
 static struct file_system_type droid_lkm_devtmpfs_internal_type = {
 	.name		= "devtmpfs",
-	.init_fs_context = NULL,	/* filled in from the kernel's shmem */
-	.kill_sb	= NULL,
+	.init_fs_context = droid_lkm_devtmpfs_init_fs_context,
+	.kill_sb	= droid_lkm_devtmpfs_kill_sb,
 	/* alloc_super() refs the type owner and deactivate puts it back, so a live sb pins the module */
 	.owner		= THIS_MODULE,
 };
@@ -719,10 +734,6 @@ __nocfi noinline int droid_lkm_misc_devtmpfs_init(void)
 	err = droid_lkm_devtmpfs_resolve();
 	if (err)
 		return err;
-
-	droid_lkm_devtmpfs_internal_type.init_fs_context =
-		droid_lkm_devtmpfs_ks.shmem_init_fs_context;
-	droid_lkm_devtmpfs_internal_type.kill_sb = droid_lkm_devtmpfs_ks.kill_litter_super;
 
 	droid_lkm_devtmpfs_mnt = droid_lkm_devtmpfs_ks.vfs_kern_mount(
 		&droid_lkm_devtmpfs_internal_type, 0, "devtmpfs", opts);

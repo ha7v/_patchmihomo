@@ -8,6 +8,7 @@ will NOT catch, including:
   - Missing __nocfi on functions calling hook trampolines (*_orig / orig /
     droid_lkm_orig_*) or kallsyms-resolved function pointers (droid_lkm_ks.*,
     misc/devtmpfs tables, dlc_vendor_syms.*, and file-local function pointers)
+  - Raw resolved function addresses published as kernel callbacks
   - Direct kallrecon_klp() calls bypassing hidden-symbol/shim guards
   - Cross-kernel ABI regressions (raw MODULE_IMPORT_NS, direct ns_common::ops)
   - Missing .write = hk_write_kernel in struct hk_cfg (MTK fixmap protection)
@@ -627,6 +628,44 @@ def collect_file_scope_fnptrs(masked: str) -> Set[str]:
     return ptrs
 
 
+def check_ksym_callbacks(masked: str, path: str, findings: List[Finding]) -> None:
+    """A typed wrapper, not a raw function body, must be the CFI target."""
+    # A member initializer, obj.field or ptr->field. Match the whole RHS so
+    # that calls through a resolved pointer and capability tests stay valid.
+    member = re.compile(r"(?:\.|->)\s*(\w+)\s*=(?!=)\s*([^;,{}]+)(?=[;,}])")
+    resolver = r"(?:droid_lkm_(?:misc_)?sym|ds_compat_sym|kallsyms_lookup_name)"
+    cast = r"\((?:[^();]|\([^();]*\))*\)\s*"
+    source = re.compile(
+        rf"(?:{cast})*(?:\(\s*|READ_ONCE\s*\(\s*)*"
+        rf"({KSYM_TABLE}\s*\.\s*\w+|{resolver}\s*\([^;]*\)|\w+(?:\.\w+)*)\s*\)*"
+    )
+    # Aliases can also be data pointers or call results. Restrict those to
+    # callback slots used by the VFS, procfs, namespace, LSM and network ops.
+    callback = re.compile(
+        r"(?:init_fs_context|kill_sb|mount|init|exit|free|open|close|release|llseek|"
+        r"read|write|poll|mmap|fsync|flush|fallocate|show|start|next|stop|"
+        r"get|put|get_parent|owner|install|match|checkentry|destroy|hook|"
+        r"alloc_inode|evict_inode|free_inode|get_tree|statfs|create|unlink|lookup|"
+        r"fault|get_unmapped_area|[a-z_]+_iter|[a-z_]+_ioctl|(?:proc|d|cred)_\w+)"
+    )
+    bound = collect_sym_bound_fnptrs(masked) | collect_file_scope_fnptrs(masked)
+    for m in member.finditer(masked):
+        rhs = source.fullmatch(m[2].strip())
+        if not rhs:
+            continue
+        if not re.match(rf"(?:{KSYM_TABLE}\s*\.|{resolver}\s*\()", rhs[1]) and not (
+            rhs[1] in bound and callback.fullmatch(m[1])
+        ):
+            continue
+        # Populating the resolver itself (including *syms[i].slot) is fine.
+        if re.search(rf"(?:\b{KSYM_TABLE}|\*\s*\w+\s*\[[^]]+\])\s*$", masked[:m.start()]):
+            continue
+        findings.append(Finding(
+            "ERROR", "kcfi-raw-ksym-callback", path, masked.count("\n", 0, m.start()) + 1,
+            f"callback '{m[1]}' gets raw '{rhs[1]}'; bind a typed module wrapper instead",
+        ))
+
+
 def check_kcfi_indirect_calls(
     c_files: List[Path],
     parsed: Dict[Path, Tuple[str, str, List[CFunction]]],
@@ -652,6 +691,7 @@ def check_kcfi_indirect_calls(
     for p in c_files:
         r = rel(p, root)
         _, masked, funcs = parsed[p]
+        check_ksym_callbacks(masked, r, findings)
         bound_ptrs = collect_sym_bound_fnptrs(masked)
         bound_ptrs |= collect_file_scope_fnptrs(masked)
         bound_pat = (
@@ -1520,6 +1560,20 @@ def run_self_test() -> int:
                 f"{declaration} static {attrs} void test(void) {{ {call}; }}",
                 set() if attrs else {"kcfi-call-missing-nocfi"},
             ))
+    for name, code, bad in (
+        ("multiline", "fs.init_fs_context =\n droid_lkm_devtmpfs_ks.shmem_init_fs_context;", True),
+        ("initializer", "struct proc_ops ops = { .proc_read = droid_lkm_ks.read, };", True),
+        ("cast", "ops->kill_sb = (kill_t)ds_compat_sym(\"kill_litter_super\");", True),
+        ("alias", "fn_t cb = droid_lkm_misc_sym(\"read\"); ops->read = cb;", True),
+        ("slot", "void **slot = (void **)&raw; ops->show = READ_ONCE(raw);", True),
+        ("wrapper", "struct file_system_type fs = { .kill_sb = local_kill };", False),
+        ("result", "static __nocfi int test(void) { req.name = droid_lkm_ks.name(dev); }", False),
+        ("resolve", "droid_lkm_ks.read = (fn_t)droid_lkm_sym(\"read\");", False),
+        ("data", "int *limit = (int *)droid_lkm_sym(\"limit\"); ctl.extra2 = limit;", False),
+    ):
+        cases.append(("callback_" + name, "src/misc/sample.c", code,
+                      {"kcfi-raw-ksym-callback"} if bad else set()))
+
     failures = 0
     for cname, relpath, src, expected_rules in cases:
         with tempfile.TemporaryDirectory(prefix="dlkm_selftest_") as td:
