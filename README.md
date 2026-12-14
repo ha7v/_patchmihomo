@@ -21,6 +21,20 @@ compatibility.
 | **6.12** | Android 16 | `android16-6.12` |
 | **6.18** | Android 17 | `android17-6.18` |
 
+The optional `droid_lkm_misc.ko` is built for 5.15 through 6.12. Its
+[fake user namespaces](docs/FAKE_USERNS.md) support selected sandbox workloads.
+Rootless containers are unsupported.
+
+With `CONFIG_PID_NS=n`, the `main` backend retains published PID namespaces
+until reboot because the kernel can still hold uncounted references. The
+system-wide limit is 4096 per boot. Further creation fails with `ENOSPC`.
+Check `pidns objects` in `/proc/droid_lkm/features` before long runs.
+
+## Tests
+
+- [test-namespaces.c](scripts/dev/test-namespaces.c) checks clone semantics and namespace lifetimes. Run it as root in a disposable guest.
+- [test-sandbox.py](scripts/dev/test-sandbox.py) checks bubblewrap, Chromium and Firefox ESR as an unprivileged user.
+
 ## Contributors
 
 See [CONTRIBUTORS.md](CONTRIBUTORS.md).

@@ -1,133 +1,90 @@
-# Fake User Namespace (`src/misc/userns/`) 设计与维护手册
+# Fake User Namespace 设计与维护手册
 
-本文档记录 `droid_lkm_misc.ko` 中模拟用户命名空间（fake userns）的架构边界、核心不变量、对象生命周期矩阵、安全红线与维护检查清单，供后续迭代与排错查阅。
+`droid_lkm_misc.ko` 的 [userns](../src/misc/userns/) 为受控设备上的部分 Linux 沙盒提供兼容层。**不支持 Rootless 容器**，也不能用作不可信应用之间的多租户安全边界。
 
----
+## 1. 适用范围
 
-## 1. 设计定位与明确边界
+在 `CONFIG_USER_NS=n` 的 GKI 上，内核的 `get_user_ns()` / `put_user_ns()` 不维护引用，`current_user_ns()` 固定返回 `init_user_ns`，UID/GID 转换退化为恒等映射。模块可以为受管路径维护属主、能力检查和映射文件，无法让整个 VFS、进程凭证及权限检查都遵循容器 ID 映射。Podman、Buildah 等依赖多用户映射的 Rootless 运行方式需要原生内核支持。
 
-Android GKI 内核默认关闭 `CONFIG_USER_NS=n`，导致内核在编译期将：
-- 所有 `get_user_ns()` / `put_user_ns()` 展开为空桩（不维护引用计数）；
-- 所有 `make_kuid()` / `make_kgid()` / `from_kuid()` / `from_kgid()` 展开为恒等映射（忽略 `uid_map` / `gid_map`）；
-- 所有 `current_user_ns()` 展开为硬编码 `&init_user_ns`。
+原生 `CONFIG_USER_NS=y` 时模拟层不启用。无需这项兼容性时，可在加载 misc 时指定 `userns=0`，devtmpfs 与 xt 独立配置。启用后 procfs inode 可能长期持有模块操作表，模块需常驻，不能按 `0 live` 判断可卸载。
 
-因此 LKM 模拟层存在**明确的物理能力上限**：
+## 2. 验证范围与用法
 
-| 场景 | 是否支持 | 说明 |
-| :--- | :---: | :--- |
-| `bwrap --unshare-all` / 沙箱隔离 | **支持** | 写 `setgroups=deny` + 单条自映射 `uid_map`/`gid_map`，隔离 `user`/`pid`/`ipc`/`mnt`/`net`/`uts`/`cgroup`，挂载 `proc`/`tmpfs`/`ro-bind`，随后 `capset(0)` 丢弃权限。 |
-| Chromium / Electron / Firefox / Camoufox 沙箱 | **支持** | 支持单映射 userns + pidns/netns/seccomp，并支持 Firefox `SandboxChroot`（受控 `__arm64_sys_chroot` + 受限 userns 强制 `PFA_NO_NEW_PRIVS` + `current_chrooted()` 防逃逸门禁）。 |
-| Droidspaces `user-ns` 运行态检测与基础容器 | **支持** | 含 `/proc/<pid>/ns/user`、`NS_GET_USERNS`、`uid_map`/`gid_map`/`setgroups` 状态机、特权容器 `chown_common` 映射。 |
-| Rootless Podman / Buildah / 多 UID 发行版容器 | **不支持** | 依赖全内核 `make_kuid()`/`from_kuid()` 翻译与 `subuid` 65536 段多 UID 切换，`CONFIG_USER_NS=n` 下无法由 LKM 安全实现。 |
-| 面向恶意本地 App 的多租户安全沙箱 | **不支持** | 仅定位为单用户受控设备上的容器/沙箱兼容层；不能替代内核开启 `CONFIG_USER_NS=y`。 |
+[standard 构建 49267735694](https://github.com/ha7v/_patchmihomo/actions/runs/49267735694) 对应 `a5e8e8b`。下表记录官方 ARM64 GKI 在 QEMU TCG（`-cpu max`、`nokaslr`）中的结果。测试进程 UID 为 1000，浏览器为 Chromium 156 和 Firefox ESR 153。
 
-> **运维退路**：若某设备完全不需要 `CLONE_NEWUSER` 兼容，可直接在模块参数中设置 `droid_lkm_misc` 的 `userns=0`（仍保留 `devtmpfs` 与 `xt`），零攻击面、无需重编内核模块。
+| 目标 | 内核 | bwrap | Chromium | Firefox ESR | 结束时 userns |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `android13-5.15` | 5.15.223 | PASS | PASS | PASS | 0 live |
+| `android14-5.15` | 5.15.216 | PASS | PASS | PASS | 0 live |
+| `android14-6.1` | 6.1.182 | PASS | PASS | PASS | 0 live |
+| `android15-6.6` | 6.6.143 | PASS | PASS | PASS | 0 live |
+| `android16-6.12` | 6.12.97 | PASS | PASS | PASS | 0 live |
 
----
+5.10 缺少本实现所需的 namespace 引用和属主基础设施，6.18 的 devtmpfs VFS 接口仍需适配。[Makefile](../Makefile) 对这两个版本均不构建 misc。上述结果限于所列 Guest 和软件版本，未覆盖 Android SELinux 策略、其他浏览器或 OEM 核上的浏览器。
 
-## 2. 模块组成与代码地图
+在已启用所需模块的测试 Guest 中，以**普通用户、无有效能力**运行 [test-sandbox.py](../scripts/dev/test-sandbox.py)。需要 Python 3.9+、可读的 procfs、可用的回环接口，以及 PATH 中的 `bwrap`、`chromium` 和 `firefox-esr`。
 
-| 文件 | 职责 |
+```sh
+python3 scripts/dev/test-sandbox.py --timeout 120
+python3 scripts/dev/test-sandbox.py bwrap
+python3 scripts/dev/test-sandbox.py chromium firefox
+```
+
+不指定测试名时运行全部三项。标准输出逐项报告 PASS、FAIL、SKIP，末行 JSON 含计数、命名空间和进程样本。全部通过返回 0，缺少程序返回 77，有失败时返回 1。验收要求没有跳过项。
+
+- **bubblewrap** 使用 `--unshare-all --as-pid-1`。检查 user、pid、ipc、mnt、net、uts 与父进程不同，父进程前后不变。子进程须为 PID 1、UID 不变、两张映射非空、有效能力为零且 NNP 已置位。还要验证 `setuid(0)` 失败、只读绑定写入返回 `EROFS`、proc、dev 和 tmpfs 可用。
+- **两个浏览器** 分别用新配置目录执行回环页面的随机算式，由 JS 回传 DOM 结果。脚本在新会话内采样运行中的内容进程，要求所有匹配样本都满足 `Seccomp=2`、`NoNewPrivs=1`、`CapEff=0`。禁止 `--no-sandbox`。Chromium renderer 要求 pid 和 net 隔离。Firefox Web Content 要求 user、ipc、net 隔离且根目录改变，本次 SandboxChroot 实测为 `/proc/<pid>/fdinfo`。证据来自 procfs，不依赖浏览器退出状态或截图。
+
+## 3. Hook 清单与初始化顺序
+
+以下按 `src/misc/userns/` 在上述五个目标、默认 `captrace=0` 下安装的 `ds_hook` 实例计数。包含 proc lookup 槽位，不含主模块、devtmpfs、原生 LSM 节点、pernet 和 nsops 回调。
+
+| 位置 | 入口 | 数量 |
+| :--- | :--- | ---: |
+| `userns_owner.c` | `ida_free`、`copy_mnt_ns`、`copy_utsname`、`copy_cgroup_ns`、`copy_time_ns`、`fs_context_for_mount` | 6 |
+| `userns_hooks.c` 权限 | `security_capable`（Full LTO 改为 `cap_capable`）、`capable_wrt_inode_uidgid`、`mount_capable` | 3 |
+| ucounts | `inc_ucount`、`alloc_ucounts`、`set_cred_ucounts` | 3 |
+| 文件操作 | `chown_common`、`__arm64_sys_chroot` | 2 |
+| cred 记账回退 | `security_cred_free`、`prepare_creds`、`security_transfer_creds` | 0 或 3 |
+| 创建入口 | `copy_creds`、`ksys_unshare` | 2 |
+| `userns_proc.c` | `proc_tgid_base_lookup`、`proc_tid_base_lookup`，优先替换 inode operations 的 lookup 槽位 | 2 |
+
+5.15、6.1 和 6.6 共 **18** 个，另由 `userns_lsm.c` 经 BTF 验证后注册 `cred_prepare`、`cred_free`、`cred_transfer`。6.12 使用 cred 回退，共 **21** 个。其他构建需核对安装日志。回退可使用 `__put_cred`，transfer、ucounts 辅助入口和 chroot 受符号及布局限制，chown 可退到 `__arm64_sys_fchownat` 和 `__arm64_sys_fchown`。非 Full LTO 启用 captrace 时可额外挂 `cap_capable`，Full LTO 复用权限入口。
+
+`userns_core.c` 先注册 nsops 与跨模块引用回调，再安装 owner 回收和创建路径。权限检查、ucounts 和 cred 记账就绪后才安装两个创建入口。初始化和关闭用 `smp_store_release()` 发布 `droid_lkm_userns_ready`，创建入口用 `smp_load_acquire()` 读取。映射文件在此后安装，需单独检查 `userns id map files` 状态。
+
+## 4. 创建与权限边界
+
+- **clone** 在 `copy_creds` 为尚未运行的子任务安装凭证，拒绝 `CLONE_NEWUSER` 与 `CLONE_FS` 或 `CLONE_THREAD` 组合。主模块在 `create_new_namespaces` 处理 PID/IPC，不再拦截 clone、clone3 系统调用或改写用户参数页。
+- **unshare** 先验证 flags 和线程约束。创建 userns 时预分配私有回滚凭证，再临时安装新凭证。组合创建其他命名空间时，显式传入 cred 调用内核的 `unshare_nsproxy_namespaces()`，已移除对该函数的 Hook。新建 mnt 时用 `copy_fs_struct()` 暂存 root/pwd。准备好 nsproxy 后才提交 files、fs、SEM_UNDO 等核心状态，最后切换命名空间并应用暂存路径。失败时释放未发布对象并按需恢复凭证。
+- **受限凭证** 在五组能力中均去掉 `CAP_SETUID` 和 `CAP_SETGID`，权限入口再次检查。引用获取失败时先清空全部能力再回到 `init_user_ns`。已处于 chroot 或无法解析 `current_chrooted` 时拒绝创建。未验证 `task_struct.atomic_flags` 布局时拒绝创建或加入受限 userns。成功的 clone、unshare、setns 对受限任务设置不可逆的 `PFA_NO_NEW_PRIVS`。setns 还要求独占 fs，并检查当前及目标命名空间的 `CAP_SYS_ADMIN`。
+- **chroot** 假 userns 不授予对宿主初始命名空间的能力。只有受控 chroot 调用中，任务及凭证匹配、持有有效 `CAP_SYS_CHROOT` 且具备特权或已设置 NNP 时，才将编译期固定的目标修正为凭证所属命名空间并交给原检查。两颗 Full LTO 5.15 会内联 `security_capable()`，因此在 commoncap 的 `cap_capable` 回调内处理，其他 LSM 仍由内核调度。
+- **挂载** 同步挂载的 `fs_context` 借用凭证的 owner 引用。Full LTO 可能内联 `fs_context_for_mount()`，此时 `mount_capable` 只修正当前凭证新建、仍指向初始 userns 且文件系统允许 `FS_USERNS_MOUNT` 的挂载上下文。未验证直接使用 `fsopen()` 的新挂载 API。
+
+## 5. 生命周期与并发
+
+`userns_core.c` 用 `atomic_try_cmpxchg()` 预留全局 1024 个名额之一，失败路径退还名额。层级只读写 `uns.level`，无全局对象链表。最后一次 put 先解除假 PID 命名空间的借用，再退还名额。随后 `call_rcu()` 转交工作队列归还 proc inum、释放对象和父引用。**0 live 表示引用计数对应的名额已归还**，RCU 回调和工作队列仍可能在运行。
+
+| 引用来源 | 获取与归还 |
 | :--- | :--- |
-| `src/misc/userns/userns_core.c` | `struct droid_lkm_userns` 分配、全局列表（上限 `1024`）、`get`/`put` 引用计数、RCU + workqueue 异步销毁、模块驻留（`stay_resident`）与初始化编排。 |
-| `src/misc/userns/userns_lsm.c` | **首选** cred 生命周期记账：读取运行时 BTF 布局，经私有 `vmap` + `stop_machine()` 向 `security_hook_heads` 挂载 `cred_prepare` / `cred_free` / `cred_transfer`（5.10–6.6 有 BTF 时生效，6.12+ 或无 BTF 自动回退 `ds_hook`）。 |
-| `src/misc/userns/userns_cred.c` | `cred->user_ns` 切换、受限 userns 能力裁剪（剥离 `CAP_SETUID`/`CAP_SETGID`）、fail-closed 剥权、`unshare` 失败时的 `prepare_creds()` 安全回滚。 |
-| `src/misc/userns/userns_hooks.c` | 核心闸门与入口：`security_capable`、`capable_wrt_inode_uidgid`、`mount_capable`、`unshare_nsproxy_namespaces`、`inc_ucount`/`alloc_ucounts`/`set_cred_ucounts`、`chown_common`（回退 `fchownat`+`fchown`）、受控 `__arm64_sys_chroot`、`copy_creds`、`ksys_unshare`，以及无 LSM 时的 cred hook 回退。 |
-| `src/misc/userns/userns_owner.c` | 内核私有/受管 namespace 的属主与配对引用计数：`mnt_ns`（`put_mnt_ns` + `mntns_operations.put` 幂等双守门）、`uts_ns`、`net_ns`（原生 `register_pernet_subsys`）、`cgroup_ns`、`time_ns`，以及 `fs_context_for_mount`。 |
-| `src/misc/userns/userns_nsops.c` | `/proc/<pid>/ns/user` 的 `proc_ns_operations`，向 `droid_lkm.ko` 注册 `user` namespace 类型及跨模块 `get_user_ns`/`put_user_ns` 回调。 |
-| `src/misc/userns/userns_proc.c` | `/proc/<pid>/{uid_map,gid_map,setgroups}` 实现（通过直接替换 `proc_t{g,}id_base_inode_operations.lookup` 槽位挂载）。 |
-| `src/misc/userns/userns_map.c` | 映射表解析、单向写锁、祖先链校验与内建域测试。 |
-| `src/misc/misc_layout.{h,c}` | 运行时 BTF 偏移验证（含 `*_ok` 标志区分合法偏移 `0`，如 `mnt_namespace.ns` 与 `time_namespace.user_ns`）。 |
-| `src/main/pidns/ds_proc.{h,c}`、`ipcns.c`、`pidns.c` | `droid_lkm.ko` 侧跨模块协作：为 `ipc_namespace` 持有/释放假 userns 引用，并在假 userns 销毁前通过 `droid_lkm_pidns_detach_user_ns()` 清理存活假 `pid_namespace` 的 `->user_ns`。 |
+| cred | 创建、复制及转移时记账，凭证销毁时释放。ucounts 统一归属 `init_user_ns`，避免延迟清理访问失效对象。 |
+| mnt、uts、cgroup、time | 创建时预取引用，以动态 proc inum 减 `0xf0000000` 为键登记。仅在 `ida_free` 的分配器为 `proc_inum_ida` 时匹配，先摘绑定，再归还 ID，最后 put。回收不解引用正在销毁的 namespace。 |
+| net | `register_pernet_subsys` 的 init/exit 配对。exit 以非初始常驻哨兵 `dead_uns` 替换 owner 再 put，保持 uevent 初始化和退出判断一致。 |
+| IPC 与 PID | IPC 通过主模块 hold/drop 配对。已发布的假 PID 命名空间借用 owner，userns 最后一次 put 时将其重置为 `init_user_ns`。 |
+| nsfs、proc 与父子关系 | user nsfs 的 get/put、映射文件的 open/release 分别持有引用。子 userns 持有父引用直到异步释放。 |
 
----
+Full LTO 可内联各类析构函数。移植时应核对四类动态 inum 是否仍由同一 IDA 归还，并覆盖 nsfs fd 延迟关闭。若遇静态 inum，不登记绑定。字段已指向受管 owner 时保留引用并告警，避免悬垂指针。
 
-## 3. Hook 路由策略与 F3 安装顺序
+`userns_map.c` 和 `userns_proc.c` 对每个 userns 使用一个 `seqcount_t`。默认映射已经有一个 extent，首次写入会替换它。写者在 proc mutex 下完成解析和权限检查，仅在复制 extent 和更新数量的短区间内用 `local_irq_save/restore` 包围写序列。ID 正反转换、父映射和 proc 文本读取均复制单张表并按序列重试。快照保证单张表一致，不保证 UID 和 GID 两次写入同时生效。
 
-### 3.1 路由分层（兼顾 6.1/6.6 热路径性能与全矩阵兼容）
-- **零 trap 原生扩展点**：
-  - `cred_prepare` / `cred_free` / `cred_transfer` -> BTF `security_hook_heads`（`userns_lsm.c`）
-  - `/proc/<pid>` lookup -> `proc_t{g,}id_base_inode_operations.lookup` 槽位直替（`userns_proc.c`）
-  - `net` 命名空间生命周期 -> 内核原生 `register_pernet_subsys`（`.init`+`.exit` 配对 0 Hook、零热路径开销、100% 免疫 LTO 内联；`.exit` 写入永生非-init 哨兵 `dead_uns` 保持 `uevent_net_init/exit` 对称）
-  - `mnt` nsfs 析构 -> `mntns_operations.put`（`mntns_put` 槽位直替，兜底同文件内联）
-- **高频热点（走 `ds_bhook` 单指令 4 字节 `B` 跳板，不满足时自动退回 `kprobe`）**：
-  - `security_capable`、`capable_wrt_inode_uidgid`、`set_cred_ucounts`、`copy_creds`
-- **低频冷路径（`kprobe`，零热路径负担）**：
-  - `mount_capable`、`unshare_nsproxy_namespaces`、`chown_common`、`__arm64_sys_chroot`、`inc_ucount`、`alloc_ucounts`、`ksys_unshare`
-  - namespace 属主配对：`copy_mnt_ns`/`put_mnt_ns`、`copy_utsname`/`free_uts_ns`、`copy_cgroup_ns`/`free_cgroup_ns`、`copy_time_ns`/`free_time_ns`、`fs_context_for_mount`（`net` 完全走原生 `pernet_operations` 无需 hook `copy_net_ns`）
+## 6. 回归检查
 
-### 3.2 F3 安装顺序不变量（严禁破坏）
-初始化必须严格满足 **「记账/防线在前，生产者最后，且受 `droid_lkm_userns_ready` 门禁保护」**：
-1. `droid_lkm_userns_nsops_init()`（向 `droid_lkm.ko` 注册 `user` 种类与跨模块引用回调）
-2. `droid_lkm_userns_owner_init()`（先挂所有析构回收 `put_mnt_ns`+`mntns_put`、`free_*`、`register_pernet_subsys`，再挂 `copy_*`）
-3. `droid_lkm_userns_hooks_init()`：
-   - Step 1：可逆防线与 `ucounts` 隔离（`security_capable`、`capable_wrt_inode_uidgid`、`mount_capable`、`unshare_nsproxy_namespaces`、`inc_ucount`、`alloc_ucounts`、`set_cred_ucounts`、`chown_common`）
-   - Step 2：不可逆 LSM cred 记账（`userns_lsm_init()` 或 `ds_hook` 回退）
-   - Step 3：生产者入口（`copy_creds`、`ksys_unshare`）+ `smp_wmb()` + `WRITE_ONCE(droid_lkm_userns_ready, true)`
-
----
-
-## 4. 对象生命周期与引用计数矩阵（防 UAF 核心）
-
-**铁律**：由于 `get_user_ns()` / `put_user_ns()` 是空桩，**凡是往任何内核结构体写入 `&u->uns` 的位置，必须明确回答「谁拿引用、谁在不可逆析构点归还引用」；若无法闭环，必须 fail-closed 写 `init_user_ns`。**
-
-> **Clang ThinLTO 同文件内联教训（严禁踩坑）**：
-> - 在 GKI `CONFIG_LTO_CLANG_THIN=y` 下，同编译单元内部的辅助函数（如 `fs/namespace.c` 里的 `static free_mnt_ns`、`net/core/net_namespace.c` 里的 3 行 `net_drop_ns`）即使在 `/proc/kallsyms` 中留有冷路径符号，主析构路径也已被内联进 `put_mnt_ns` / `cleanup_net`，单独 hook 它们会导致 100% 引用泄漏；跨文件的 1 行函数 `proc_free_inum` 同样未导出 `__ksymtab`，有跨文件 LTO 内联风险。
-> - 析构回收必须锚定在**头文件非 inline 慢路径外部接口**（如 `free_uts_ns`/`free_cgroup_ns`/`free_time_ns`、`put_mnt_ns`）或**运行时不可内联的链表/虚表回调**（`register_pernet_subsys`、`mntns_operations.put`）。
-
-| 内核对象 / 字段 | `get` / 持有位置 | `put` / 清理位置 | BTF / 安全性说明 |
-| :--- | :--- | :--- | :--- |
-| `struct cred::user_ns` | `userns_cred.c` / `userns_lsm.c` (`cred_prepare` & `cred_transfer`) | `userns_lsm.c` (`cred_free` 用 `xchg` 幂等防双释放 + F2 `cred->security == NULL` 防线) | `u->count` 归零后走 `call_rcu` + `schedule_work` 异步释放，覆盖 `put_cred_rcu` 全流程。 |
-| `struct ucounts::ns` | **永不持有 `&u->uns`** | — | **核心不变量**：`inc_ucount` / `alloc_ucounts` / `set_cred_ucounts` 将假 userns 一律重定向至永生的 `init_user_ns`，一次根治异步 `cleanup_net -> dec_ucount` UAF 与 `execve -> dec_rlimit_ucounts` 下溢 `WARN_ON_ONCE`。 |
-| `mnt_namespace::user_ns` | `userns_owner.c` (`copy_mnt_ns`) | `userns_owner.c` (`put_mnt_ns` + `mntns_operations.put` 双入口，`refcount_dec_not_one` + 原子 `xchg` 幂等并在 `orig()` 后 `put`) | 同时覆盖跨 TU `free_nsproxy` 与延迟关闭 `/proc/<pid>/ns/mnt` fd（防 `put_mnt_ns` 内联进 `mntns_put`）；BTF `mnt_namespace.{ns,user_ns}` 验证。 |
-| `uts_namespace::user_ns` | `userns_owner.c` (`copy_utsname`) | `userns_owner.c` (`free_uts_ns`，`orig()` 之后 `put`) | 覆盖 `unshare()` 与 `clone()`；需 BTF `uts_namespace.user_ns` + 析构符号同时就绪。 |
-| `net::user_ns` | `userns_owner.c` (`register_pernet_subsys` 的 `.init` 回调，内核 `setup_net()` 先写入 `net->user_ns` 再调用 `.init` 持引用) | `userns_owner.c` (`register_pernet_subsys` 的 `.exit` 回调，原子 `xchg` 写入永生非-init 哨兵 `dead_uns` 后 `put`) | 零 hook、零热路径开销、100% 免疫 LTO 内联；严禁在 `.exit` 改回 `init_user_ns`（否则 `cleanup_net` 逆序执行到 `uevent_net_exit` 会因 `net->user_ns == &init_user_ns` 误删未入链的 `ue_sk->list` 触发空指针 panic）。 |
-| `cgroup_namespace::user_ns` | `userns_owner.c` (`copy_cgroup_ns`) | `userns_owner.c` (`free_cgroup_ns`，`orig()` 之后 `put`) | 覆盖 `unshare()` 与 `clone()`；BTF 校验。 |
-| `time_namespace::user_ns` | `userns_owner.c` (`copy_time_ns`) | `userns_owner.c` (`free_time_ns`，`orig()` 之后 `put`) | 注意 `time_namespace.user_ns` 偏移为 `0`，须用 `_ok` 布尔判定。 |
-| `ipc_namespace::user_ns` | `src/main/ipcns/ipcns.c` (`droid_lkm_userns_hold`) | `src/main/ipcns/ipcns.c` (`ds_free_ipc_ns` 调 `droid_lkm_userns_drop`) | 通过 `droid_lkm_ns_kind_reg` 跨模块回调闭环。 |
-| `pid_namespace::user_ns` | `src/main/pidns/pidns.c`（不增 `u->count`，避免假 pidns 常驻导致 `u` 泄漏） | `userns_core.c` 在 `u->count == 0` 且 `call_rcu` 之前调 `droid_lkm_pidns_detach_user_ns(&u->uns)` | 将残留假 `pid_namespace->user_ns` 原子重设为 `init_user_ns`。 |
-| `nsfs` `/proc/<pid>/ns/user` | `userns_nsops.c` (`nsops_get`) | `userns_nsops.c` (`nsops_put`) | 标准 nsfs 引用计数。 |
-| `/proc/<pid>/{uid,gid}_map` | `userns_proc.c` (`proc_ns` / `open`) | `userns_proc.c` (`release`) | 打开文件期间持引用。 |
-| `struct fs_context::user_ns` | 不单独计引用（同步 `do_new_mount` 期间借用 `current->cred` 引用） | 挂载返回即销毁 | 已知限制：不覆盖直接调 `alloc_fs_context()` 的 `fsopen()` 新挂载 API。 |
-| 父子嵌套 `u->uns.parent` | `userns_core.c` (`droid_lkm_userns_create`，`got_parent` 守卫防失败双 `put`) | `userns_core.c` (`droid_lkm_userns_free_work`) | 嵌套深度上限 32。 |
-
----
-
-## 5. 安全红线（绝不可退让）
-
-1. **禁止假 userns 持有对 `init_user_ns` 的任何能力**：`droid_lkm_userns_seccap_eval()` 对 `ns == init_user_ns` 且 `cred` 位于假 userns 的请求一律返回 `-EPERM`。唯一操作级编译期失真修正针对 `SYSCALL_DEFINE1(chroot)`（`CONFIG_USER_NS=n` 下将 `current_user_ns()` 展成 `&init_user_ns`）：仅当任务在 `__arm64_sys_chroot` 包装器内、匹配栈上登记的 `(current, cred)` 令牌且满足 `in_task()`、`CAP_SYS_CHROOT` 与 `privileged || PFA_NO_NEW_PRIVS` 时，将目标命名空间翻译回 `cred->user_ns` 并透传给原 `security_capable()`（保留 `cap_capable` + SELinux + BPF LSM 完整决策链）。
-2. **受限假 userns（`!u->privileged`）严禁 `CAP_SETUID` / `CAP_SETGID` 并强制 `PFA_NO_NEW_PRIVS`（P0-1 / setuid+chroot LPE 防线）**：
-   - `userns_cred.c`：对 `!u->privileged` 从 `cap_{inheritable,permitted,effective,ambient,bset}` 全部剥离 `CAP_SETUID` 和 `CAP_SETGID`；
-   - `userns_hooks.c`：`droid_lkm_userns_seccap_eval()` 对 `!targ_u->privileged` 硬拦截 `CAP_SETUID`/`CAP_SETGID`（连父属主规则也不可绕过，仅宿主 root 或特权祖先放行）；
-   - `userns_hooks.c` & `userns_nsops.c`：在 `unshare`（预分配回滚 cred 消除 OOM 残留窗口）/ `clone` / `setns` 进入 `!u->privileged` 假 userns 时，通过 BTF 严格校验（偏移 + 宽度 + 对齐 + 结构体边界）的 `task_struct.atomic_flags` 不可逆置位 `PFA_NO_NEW_PRIVS`，并补齐 `CLONE_FS`/`CLONE_THREAD`、`fs_struct.users == 1`（`setns`）与 `current_chrooted()` 防逃逸门禁（缺失 `atomic_flags` BTF 或 `current_chrooted` 时受控 `chroot` 自动 fail-closed 为 `unsupported`）。
-   - 原因：`make_kuid()`/`make_kgid()` 在 `CONFIG_USER_NS=n` 下退化为恒等映射，若放行这两个能力或允许无 `NO_NEW_PRIVS` 的 `chroot`/挂载，非特权进程可通过 `setresuid(0)` 或伪造根目录执行 setuid-root 二进制穿透 VFS DAC 与 `kill()` 权限检查。
-3. **引用失败必须 fail-closed**：`droid_lkm_userns_cred_fail_closed()` 在把 `user_ns` 退回 `init_user_ns` 前必须先清空全部 5 组 capability 集合（F1-a/F1-b）。
-4. **`unshare` 失败回滚必须分配新 cred**：通过 `droid_lkm_userns_rollback_current()` 走 `prepare_creds()` 构造 `subscribers == 0` 的未提交凭证再 `commit_creds()`，严禁把 `get_task_cred()` 返回的共享只读凭证强转给 `commit_creds()`。
-5. **模块驻留不可撤销**：一旦注册 `proc_ns_operations` 或向 `security_hook_heads` 挂载不可逆 LSM 节点，即通过 `try_module_get(THIS_MODULE)` 锁定驻留（`rmmod` 必须返回 `-EBUSY`）。
-
----
-
-## 6. 维护与回归检查清单
-
-每次修改 `src/misc/userns/` 或 `src/misc/misc_layout.*` 后，按顺序完成以下验证：
-
-```bash
-# 1. 静态不变量门禁（BTI / KCFI / __nocfi / 结构体直访 / ABI）
+```sh
 python3 scripts/dev/check-invariants.py --self-test
 python3 scripts/dev/check-invariants.py --strict --include-misc
-
-# 2. CI 编译全矩阵零警告检查（5.10 ~ 6.18 standard / native / both）
-#    重点确认 5.15 / 6.1 / 6.6 / 6.12 上 droid_lkm_misc.ko 零警告
-
-# 3. 刷入重启后核查运行态表面
-sudo python3 scripts/dev/diag-device.py
-#    核对 /proc/droid_lkm_misc/status:
-#      - userns cred lsm   : ready (security_hook_heads ...)
-#      - userns ucounts    : ready (init_user_ns (inc+alloc+setcred))
-#      - userns mount owner: ready (field verified via Type_info (put_mnt_ns+mntns_put))
-#      - userns ns owners  : ready (mnt ipc uts net cgroup time)
-#      - userns objects    : ready (0 live of 1024)
-
-# 4. 宿主 + lyra 全套功能、安全（含 userns_lpe_guard）与压测
-sudo python3 scripts/dev/test-runtime.py --lyra --stress
+git diff --check
 ```
+
+在一次性 Guest 中检查 `/proc/droid_lkm_misc/status` 的 userns、cred、ucounts、chroot、映射文件和 selftest 状态。以 root 运行 [test-namespaces.c](../scripts/dev/test-namespaces.c) 编译出的程序，再以普通用户运行沙盒测试。结束后等待 `userns objects` 回到基线，检查串口日志中的内核异常。
+
+`CONFIG_PID_NS=n` 时，nsproxy 和 struct pid 可能持有未计数的 PID 命名空间引用。`main` 后端每次启动最多保留 4096 个已发布的 PID 命名空间，任务退出不退额度。达到上限后新建返回 `ENOSPC`。请另查 `/proc/droid_lkm/features` 的 `pidns objects`，勿将其与 userns 的 live 配额混用。
