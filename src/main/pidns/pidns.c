@@ -388,8 +388,9 @@ void droid_lkm_pidns_put(struct pid_namespace *ns)
 	 * A pidfd can outlive free_pid()'s IDR removal and an RCU grace period:
 	 * final put_pid() still needs ns->pid_cachep. Children borrow parent too.
 	 */
-	if (ns && ns != droid_lkm_ks.init_pid_ns)
-		refcount_dec_not_one(droid_lkm_pidns_refcount(ns));
+	if (ns && ns != droid_lkm_ks.init_pid_ns &&
+	    !refcount_dec_not_one(droid_lkm_pidns_refcount(ns)))
+		droid_lkm_dbg("pidns %p retained by registry\n", ns);
 }
 
 /* Only for creation failures before the first nsproxy store. */
