@@ -285,6 +285,19 @@ static inline int ipc_idr_alloc(struct ipc_ids *ids, struct kern_ipc_perm *new)
 	return idx;
 }
 
+/* Only the host lacks a tracked namespace reference of its own. */
+static bool ipc_host_ids(struct ipc_ids *ids)
+{
+	struct ipc_namespace *host = droid_lkm_ipcns_host_ns();
+	int i;
+
+	if (host)
+		for (i = 0; i < DROID_LKM_IPC_IDS_COUNT; i++)
+			if (ids == droid_lkm_ipcns_ids(host, i))
+				return true;
+	return false;
+}
+
 /**
  * ipc_addid - add an ipc identifier
  * @ids: ipc identifier set
@@ -337,6 +350,8 @@ int ipc_addid(struct ipc_ids *ids, struct kern_ipc_perm *new, int limit)
 	}
 
 	ids->in_use++;
+	if (ids->in_use == 1 && ipc_host_ids(ids))
+		droid_lkm_keepalive_pin();
 	if (idx > ids->max_idx)
 		ids->max_idx = idx;
 	return idx;
@@ -501,6 +516,8 @@ void ipc_rmid(struct ipc_ids *ids, struct kern_ipc_perm *ipcp)
 
 	WARN_ON_ONCE(idr_remove(&ids->ipcs_idr, idx) != ipcp);
 	ids->in_use--;
+	if (!ids->in_use && ipc_host_ids(ids))
+		droid_lkm_reaper_wake();
 	ipcp->deleted = true;
 
 	if (unlikely(idx == ids->max_idx)) {
