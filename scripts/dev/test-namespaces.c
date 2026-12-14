@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -208,6 +210,170 @@ static void userns_unshare_atomic(void)
 	CHECK(ns_inode("/proc/self/ns/uts") == uts);
 }
 
+struct ns_stats {
+	unsigned int retained, limit, bytes, busy;
+	unsigned int tracked, pending, peak;
+};
+
+static struct ns_stats drained_stats(void)
+{
+	struct ns_stats s = { 0 };
+	int attempt;
+
+	for (attempt = 0; attempt < 300; attempt++) {
+		FILE *f = fopen("/proc/droid_lkm/features", "r");
+		char line[512];
+		bool pid = false, ipc = false;
+
+		CHECK(f);
+		while (fgets(line, sizeof(line), f)) {
+			if (sscanf(line, "pidns objects %u retained of %u, %u bytes each, busy=%u",
+				   &s.retained, &s.limit, &s.bytes, &s.busy) == 4)
+				pid = true;
+			if (sscanf(line, "ipcns objects %u tracked, %u pending, %u peak pending",
+				   &s.tracked, &s.pending, &s.peak) == 3)
+				ipc = true;
+		}
+		CHECK(!fclose(f) && pid && ipc);
+		if (!s.busy && !s.tracked && !s.pending)
+			return s;
+		usleep(20000);
+	}
+	fprintf(stderr, "drain timeout pid_busy=%u ipc=%u pending=%u\n",
+		s.busy, s.tracked, s.pending);
+	_exit(1);
+}
+
+static void pidns_retention(void)
+{
+	enum { rounds = 200 };
+	struct ns_stats before = drained_stats(), after;
+	int i, fd = -1;
+	struct clone_args args = {
+		.flags = CLONE_NEWPID | CLONE_PIDFD,
+		.pidfd = (uintptr_t)&fd,
+		.exit_signal = SIGCHLD,
+	};
+
+	for (i = 0; i < rounds; i++) {
+		pid_t child = syscall(SYS_clone3, &args, sizeof(args));
+
+		if (!child)
+			_exit(syscall(SYS_getpid) != 1);
+		CHECK(child_ok(child));
+		if (!i) {
+			/* Keep the first struct pid past wait and all subsequent exits. */
+			args.flags = CLONE_NEWPID;
+			args.pidfd = 0;
+		}
+	}
+	after = drained_stats();
+	CHECK(!close(fd));
+	CHECK(after.retained == before.retained + rounds && after.retained <= after.limit);
+	CHECK(after.bytes > 0);
+	printf("PID rounds=%d retained=%u->%u limit=%u payload_delta=%u busy=%u\n",
+	       rounds, before.retained, after.retained, after.limit, rounds * after.bytes,
+	       after.busy);
+}
+
+static void ipcns_batch(void)
+{
+	enum { workers = 8, rounds = 32 };
+	pid_t children[workers];
+	struct ns_stats after;
+	int i, j, gate[2];
+
+	(void)drained_stats();
+	CHECK(!pipe(gate));
+	for (i = 0; i < workers; i++) {
+		children[i] = fork();
+		CHECK(children[i] >= 0);
+		if (!children[i]) {
+			char c;
+
+			close(gate[1]);
+			CHECK(!read(gate[0], &c, 1));
+			for (j = 0; j < rounds; j++) {
+				CHECK(!unshare(CLONE_NEWIPC));
+				check_msg_info(0, 0, 0);
+				CHECK(msgget(IPC_PRIVATE, 0600) >= 0);
+			}
+			_exit(0);
+		}
+	}
+	close(gate[0]);
+	close(gate[1]);
+	for (i = 0; i < workers; i++)
+		CHECK(child_ok(children[i]));
+	after = drained_stats();
+	CHECK(after.peak > 0);
+	printf("IPC workers=%d rounds=%d tracked=%u pending=%u peak=%u\n",
+	       workers, rounds, after.tracked, after.pending, after.peak);
+}
+
+struct map_race {
+	int fd;
+	atomic_int readers;
+};
+
+static const char map_new[] = "7 1000 3\n50 2000 8\n";
+
+static void *read_maps(void *data)
+{
+	struct map_race *race = data;
+	const char *old = "         0          0 4294967295\n";
+	const char *new = "         7       1000          3\n        50       2000          8\n";
+	bool started = false;
+	char buf[128];
+
+	for (;;) {
+		ssize_t n = pread(race->fd, buf, sizeof(buf) - 1, 0);
+
+		CHECK(n > 0);
+		buf[n] = 0;
+		if (started && !strcmp(buf, new))
+			return NULL;
+		CHECK(!strcmp(buf, old));
+		if (!started) {
+			started = true;
+			atomic_fetch_add(&race->readers, 1);
+		}
+		sched_yield();
+	}
+}
+
+static void map_consistency(void)
+{
+	const char *paths[] = { "/proc/self/uid_map", "/proc/self/gid_map" };
+	int round, i, j;
+
+	for (round = 0; round < 16; round++) {
+		pid_t child = fork();
+
+		if (child) {
+			CHECK(child_ok(child));
+			continue;
+		}
+		alarm(5);
+		CHECK(!unshare(CLONE_NEWUSER));
+		for (i = 0; i < 2; i++) {
+			pthread_t threads[2];
+			struct map_race race = { .fd = open(paths[i], O_RDWR) };
+
+			CHECK(race.fd >= 0);
+			for (j = 0; j < 2; j++)
+				CHECK(!pthread_create(&threads[j], NULL, read_maps, &race));
+			while (atomic_load(&race.readers) < 2)
+				sched_yield();
+			CHECK(write(race.fd, map_new, sizeof(map_new) - 1) == sizeof(map_new) - 1);
+			for (j = 0; j < 2; j++)
+				CHECK(!pthread_join(threads[j], NULL));
+			CHECK(!close(race.fd));
+		}
+		_exit(0);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	static const struct {
@@ -220,6 +386,9 @@ int main(int argc, char **argv)
 		{ "ipc_file_lifetime", ipc_file_lifetime },
 		{ "ipc_proc_lifetime", ipc_proc_lifetime },
 		{ "userns_unshare_atomic", userns_unshare_atomic },
+		{ "pidns_retention", pidns_retention },
+		{ "ipcns_batch", ipcns_batch },
+		{ "map_consistency", map_consistency },
 	};
 	unsigned int i, count = 0, failed = 0;
 
@@ -229,13 +398,18 @@ int main(int argc, char **argv)
 
 		if (argc > 1 && strcmp(argv[1], tests[i].name))
 			continue;
-		if (tests[i].run == userns_unshare_atomic && argc == 1 &&
+		if ((tests[i].run == userns_unshare_atomic || tests[i].run == map_consistency) &&
+		    argc == 1 &&
 		    access("/proc/droid_lkm_misc/status", F_OK))
+			continue;
+		if ((tests[i].run == pidns_retention || tests[i].run == ipcns_batch) &&
+		    argc == 1 && access("/proc/droid_lkm/features", F_OK))
 			continue;
 		child = fork();
 		if (!child) {
-			alarm(15);
+			alarm(30);
 			tests[i].run();
+			fflush(stdout);
 			_exit(0);
 		}
 		ok = child_ok(child);
