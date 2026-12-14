@@ -642,6 +642,20 @@ DROID_LKM_ENTRY __nocfi noinline bool droid_lkm_userns_mountcap_wrap(struct fs_c
 		return false;
 	}
 
+	/* Full LTO can inline fs_context_for_mount(). Recover the owner
+	 * before VFS checks this fresh context. Never reassign another
+	 * caller's context, an existing namespace, or a host-only fs.
+	 */
+	if (IS_ENABLED(CONFIG_LTO_CLANG_FULL) && fc && fc->fs_type &&
+	    fc->purpose == FS_CONTEXT_FOR_MOUNT &&
+	    (fc->fs_type->fs_flags & FS_USERNS_MOUNT) &&
+	    fc->user_ns == droid_lkm_userns_init_uns &&
+	    fc->cred == droid_lkm_misc_task_cred(current)) {
+		u = droid_lkm_userns_from_ns(fc->cred->user_ns);
+		if (u)
+			fc->user_ns = &u->uns;
+	}
+
 	ok = orig(fc);
 	ds_hook_leave(&droid_lkm_userns_mountcap_hook);
 	if (ok)
