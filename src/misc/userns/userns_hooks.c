@@ -9,7 +9,7 @@
  *      via security_hook_heads; fallback to ds_hook on prepare_creds,
  *      security_cred_free, and security_transfer_creds).
  *   2. Enforcement & helper hooks (security_capable, capable_wrt_inode_uidgid,
- *      mount_capable, unshare_nsproxy_namespaces, chown_common).
+ *      mount_capable, chown_common).
  *   3. Producer hooks LAST (copy_creds, ksys_unshare), gated by
  *      droid_lkm_userns_ready so no fake userns is created until every
  *      accounting and enforcement hook is active.
@@ -57,7 +57,6 @@ bool droid_lkm_userns_has_cred_security;
 bool droid_lkm_userns_ready;
 
 static struct ds_hook droid_lkm_userns_unshare_hook;
-static struct ds_hook droid_lkm_userns_nsproxy_hook;
 static struct ds_hook droid_lkm_userns_creds_hook;
 static struct ds_hook droid_lkm_userns_inodecap_hook;
 static struct ds_hook droid_lkm_userns_mountcap_hook;
@@ -78,11 +77,6 @@ static struct ds_hook droid_lkm_userns_putcred_hook;
 static struct ds_hook droid_lkm_userns_transfer_hook;
 
 static int (*droid_lkm_userns_unshare_orig)(unsigned long flags);
-static typeof(&switch_task_namespaces) droid_lkm_userns_switch_ns;
-static int (*droid_lkm_userns_nsproxy_orig)(unsigned long unshare_flags,
-					    struct nsproxy **new_nsp,
-					    struct cred *new_cred,
-					    struct fs_struct *new_fs);
 static int (*droid_lkm_userns_creds_orig)(struct task_struct *p,
 					  unsigned long clone_flags);
 
@@ -368,94 +362,82 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_seccap_wrap(const struct c
 	return ret;
 }
 
-DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_nsproxy_wrap(unsigned long unshare_flags,
-						   struct nsproxy **new_nsp,
-						   struct cred *new_cred,
-						   struct fs_struct *new_fs)
+#define USERNS_NEW_FLAGS (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | \
+			  CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWCGROUP | CLONE_NEWTIME)
+
+/*
+ * Validate before publishing even a temporary credential. Ask fork.c to
+ * check the thread/sighand/mm constraints using only validation-only bits.
+ * In particular no CLONE_FS, CLONE_FILES or CLONE_SYSVSEM can commit here.
+ */
+static __nocfi noinline int
+userns_validate_unshare(unsigned long flags, int (*orig)(unsigned long))
 {
-	const struct cred *cred = new_cred ? new_cred :
-		droid_lkm_misc_task_cred(current);
-	struct droid_lkm_userns *u = cred ? droid_lkm_userns_from_ns(cred->user_ns) : NULL;
-	struct nsproxy *nsp;
-	typeof(droid_lkm_userns_nsproxy_orig) orig = DROID_LKM_USERNS_ORIG(nsproxy);
-	int ret;
+	unsigned long check = flags & (CLONE_THREAD | CLONE_VM | CLONE_SIGHAND);
 
-	if (!orig) {
-		ds_hook_leave(&droid_lkm_userns_nsproxy_hook);
+	if (flags & ~(USERNS_NEW_FLAGS | CLONE_NEWUSER | CLONE_THREAD | CLONE_VM |
+		      CLONE_SIGHAND | CLONE_FS | CLONE_FILES | CLONE_SYSVSEM))
 		return -EINVAL;
-	}
-
-	if (!(unshare_flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
-			       CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWCGROUP |
-			       CLONE_NEWTIME))) {
-		ret = orig(unshare_flags, new_nsp, new_cred, new_fs);
-		ds_hook_leave(&droid_lkm_userns_nsproxy_hook);
-		return ret;
-	}
-
-	if (!u || !cap_raised(cred->cap_effective, CAP_SYS_ADMIN)) {
-		ret = orig(unshare_flags, new_nsp, new_cred, new_fs);
-		ds_hook_leave(&droid_lkm_userns_nsproxy_hook);
-		return ret;
-	}
-
-	ds_hook_leave(&droid_lkm_userns_nsproxy_hook);
-	/*
-	 * Per-namespace ownership (mnt/uts/net/cgroup/time/ipc) is attached
-	 * with paired refcounts inside copy_* hooks (userns_owner.c) and
-	 * droid_lkm_ipcns_create(), covering both unshare() and clone().
-	 */
-	nsp = droid_lkm_misc_ks.create_new_namespaces(unshare_flags, current, &u->uns,
-						      new_fs ? new_fs : droid_lkm_misc_task_fs(current));
-	if (IS_ERR(nsp))
-		return PTR_ERR(nsp);
-
-	*new_nsp = nsp;
-	return 0;
+	if (flags & (CLONE_NEWUSER | CLONE_NEWPID))
+		check |= CLONE_THREAD;
+	return check ? orig(check) : 0;
 }
 
 /*
- * Full LTO on GKI 5.15 folds unshare_nsproxy_namespaces into ksys_unshare
- * with a NULL new_cred. CONFIG_USER_NS=n then makes both the capable check
- * and the namespace owner refer to init_user_ns. The out-of-line helper
- * still accepts an explicit cred and runs the kernel's full LSM chain.
+ * CONFIG_USER_NS=n folds current_user_ns() to init_user_ns. Always use the
+ * explicit-cred helper, whether or not its call in fork.c survived LTO.
+ * copy_mnt_ns rewrites root/pwd, so it must only see a private scratch fs.
+ * Once fork.c commits the core flags, all remaining operations are infallible.
  */
 static __nocfi noinline int
 droid_lkm_userns_unshare_current(unsigned long flags, int (*orig)(unsigned long))
 {
-	const unsigned long ns_flags = CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
-		CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWCGROUP | CLONE_NEWTIME;
-	const struct cred *cred;
+	unsigned long core = flags & ~USERNS_NEW_FLAGS;
+	const struct cred *cred = droid_lkm_misc_task_cred(current);
+	struct fs_struct *scratch = NULL;
 	struct nsproxy *nsp = NULL;
-	unsigned long core_flags;
 	int ret;
 
-	if (!droid_lkm_userns_switch_ns || !(flags & ns_flags))
+	if (!(flags & USERNS_NEW_FLAGS))
 		return orig(flags);
-	cred = droid_lkm_misc_task_cred(current);
-	if (!cred || !droid_lkm_userns_is_ours(cred->user_ns))
-		return orig(flags);
-	if (!cap_raised(cred->cap_effective, CAP_SYS_ADMIN))
+	if (!cred || !droid_lkm_userns_is_ours(cred->user_ns) ||
+	    !cap_raised(cred->cap_effective, CAP_SYS_ADMIN))
 		return -EPERM;
-
-	/* Keep flag validation, thread checks and fs/files splitting in fork.c. */
-	core_flags = flags & ~ns_flags;
-	if (flags & CLONE_NEWNS)
-		core_flags |= CLONE_FS;
+	if (flags & CLONE_NEWPID)
+		core |= CLONE_THREAD;
 	if (flags & CLONE_NEWIPC)
-		core_flags |= CLONE_SYSVSEM;
-	ret = orig(core_flags);
+		core |= CLONE_SYSVSEM;
+	if (flags & CLONE_NEWNS) {
+		core |= CLONE_FS;
+		scratch = droid_lkm_misc_ks.copy_fs_struct(droid_lkm_misc_task_fs(current));
+		if (!scratch)
+			return -ENOMEM;
+	}
+	ret = droid_lkm_misc_ks.unshare_nsproxy_namespaces(flags, &nsp,
+							 (struct cred *)cred, scratch);
 	if (ret)
-		return ret;
+		goto out;
+	if (IS_ERR_OR_NULL(nsp)) {
+		ret = nsp ? PTR_ERR(nsp) : -EINVAL;
+		goto out;
+	}
+	ret = core ? orig(core) : 0;
+	if (ret) {
+		/* The unpublished nsproxy has exactly one reference. */
+		droid_lkm_misc_ks.free_nsproxy(nsp);
+		goto out;
+	}
+	droid_lkm_misc_ks.switch_task_namespaces(current, nsp);
+	if (scratch) {
+		struct fs_struct *fs = droid_lkm_misc_task_fs(current);
 
-	/* The kernel reads only new_cred->user_ns and borrows current->fs. */
-	ret = droid_lkm_userns_nsproxy_orig(flags, &nsp, (struct cred *)cred, NULL);
-	if (ret)
-		return ret;
-	if (IS_ERR_OR_NULL(nsp))
-		return nsp ? PTR_ERR(nsp) : -EINVAL;
-	droid_lkm_userns_switch_ns(current, nsp);
-	return 0;
+		droid_lkm_misc_ks.set_fs_root(fs, &scratch->root);
+		droid_lkm_misc_ks.set_fs_pwd(fs, &scratch->pwd);
+	}
+out:
+	if (scratch)
+		droid_lkm_misc_ks.free_fs_struct(scratch);
+	return ret;
 }
 
 DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_unshare_wrap(unsigned long flags)
@@ -471,8 +453,15 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_unshare_wrap(unsigned long
 		return -EINVAL;
 	}
 
-	if (!READ_ONCE(droid_lkm_userns_ready)) {
+	if (!READ_ONCE(droid_lkm_userns_ready) ||
+	    (!(flags & CLONE_NEWUSER) &&
+	     (!(flags & USERNS_NEW_FLAGS) || !droid_lkm_userns_of(current)))) {
 		ret = orig(flags);
+		ds_hook_leave(&droid_lkm_userns_unshare_hook);
+		return ret;
+	}
+	ret = userns_validate_unshare(flags, orig);
+	if (ret) {
 		ds_hook_leave(&droid_lkm_userns_unshare_hook);
 		return ret;
 	}
@@ -1037,21 +1026,6 @@ int droid_lkm_userns_hooks_init(void)
 	if (ret)
 		goto out_inodecap;
 
-	if (IS_ENABLED(CONFIG_LTO_CLANG_FULL) && !IS_ENABLED(CONFIG_SYSVIPC)) {
-		droid_lkm_userns_nsproxy_orig = (typeof(droid_lkm_userns_nsproxy_orig))
-			droid_lkm_misc_sym("unshare_nsproxy_namespaces");
-		droid_lkm_userns_switch_ns = (typeof(droid_lkm_userns_switch_ns))
-			droid_lkm_misc_sym("switch_task_namespaces");
-		ret = droid_lkm_userns_nsproxy_orig && droid_lkm_userns_switch_ns ? 0 : -ENOENT;
-	} else {
-		ret = droid_lkm_userns_hook_install(
-			&droid_lkm_userns_nsproxy_hook, "unshare_nsproxy_namespaces",
-			"droid_lkm_userns_nsproxy_wrap",
-			(void **)&droid_lkm_userns_nsproxy_orig, DS_HOOK_GUARD_CALLER);
-	}
-	if (ret)
-		goto out_mountcap;
-
 	/*
 	 * Pin all struct ucounts allocations/increments for fake userns onto
 	 * init_user_ns so async namespace teardown (e.g. cleanup_net ->
@@ -1063,7 +1037,7 @@ int droid_lkm_userns_hooks_init(void)
 		"droid_lkm_userns_incuc_wrap",
 		(void **)&droid_lkm_userns_incuc_orig, DS_HOOK_GUARD_CALLER);
 	if (ret)
-		goto out_nsproxy;
+		goto out_mountcap;
 
 	{
 		bool has_alloc = false;
@@ -1264,9 +1238,6 @@ out_allocuc:
 out_incuc:
 	droid_lkm_userns_unhook(&droid_lkm_userns_incuc_hook,
 				(void **)&droid_lkm_userns_incuc_orig);
-out_nsproxy:
-	droid_lkm_userns_unhook(&droid_lkm_userns_nsproxy_hook,
-				(void **)&droid_lkm_userns_nsproxy_orig);
 out_mountcap:
 	droid_lkm_userns_unhook(&droid_lkm_userns_mountcap_hook,
 				(void **)&droid_lkm_userns_mountcap_orig);
@@ -1304,8 +1275,6 @@ void droid_lkm_userns_hooks_exit(void)
 				(void **)&droid_lkm_userns_allocuc_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_incuc_hook,
 				(void **)&droid_lkm_userns_incuc_orig);
-	droid_lkm_userns_unhook(&droid_lkm_userns_nsproxy_hook,
-				(void **)&droid_lkm_userns_nsproxy_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_mountcap_hook,
 				(void **)&droid_lkm_userns_mountcap_orig);
 	droid_lkm_userns_unhook(&droid_lkm_userns_inodecap_hook,

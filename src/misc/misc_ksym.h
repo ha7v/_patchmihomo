@@ -75,10 +75,13 @@ struct droid_lkm_misc_ksym {
 	const struct mnt_idmap *nop_mnt_idmap;
 
 	/* namespace construction, called with the container's own user namespace */
-	struct nsproxy *(*create_new_namespaces)(unsigned long flags,
-						 struct task_struct *tsk,
-						 struct user_namespace *user_ns,
-						 struct fs_struct *new_fs);
+	typeof(&unshare_nsproxy_namespaces) unshare_nsproxy_namespaces;
+	typeof(&switch_task_namespaces) switch_task_namespaces;
+	typeof(&free_nsproxy) free_nsproxy;
+	typeof(&copy_fs_struct) copy_fs_struct;
+	typeof(&free_fs_struct) free_fs_struct;
+	typeof(&set_fs_root) set_fs_root;
+	typeof(&set_fs_pwd) set_fs_pwd;
 
 	/* the initial task, read for the initial mount namespace pointer */
 	struct task_struct *init_task;

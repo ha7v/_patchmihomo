@@ -82,8 +82,20 @@ int droid_lkm_misc_ksym_init(void)
 	DROID_LKM_MISC_THUNK_OPT(key_put, "key_put", typeof(droid_lkm_misc_ks.key_put));
 	DROID_LKM_MISC_THUNK_OPT(current_chrooted, "current_chrooted",
 		typeof(droid_lkm_misc_ks.current_chrooted));
-	DROID_LKM_MISC_THUNK(create_new_namespaces, "create_new_namespaces",
-		typeof(droid_lkm_misc_ks.create_new_namespaces));
+	DROID_LKM_MISC_THUNK(unshare_nsproxy_namespaces, "unshare_nsproxy_namespaces",
+		typeof(droid_lkm_misc_ks.unshare_nsproxy_namespaces));
+	DROID_LKM_MISC_THUNK(switch_task_namespaces, "switch_task_namespaces",
+		typeof(droid_lkm_misc_ks.switch_task_namespaces));
+	DROID_LKM_MISC_THUNK(free_nsproxy, "free_nsproxy",
+		typeof(droid_lkm_misc_ks.free_nsproxy));
+	DROID_LKM_MISC_THUNK(copy_fs_struct, "copy_fs_struct",
+		typeof(droid_lkm_misc_ks.copy_fs_struct));
+	DROID_LKM_MISC_THUNK(free_fs_struct, "free_fs_struct",
+		typeof(droid_lkm_misc_ks.free_fs_struct));
+	DROID_LKM_MISC_THUNK(set_fs_root, "set_fs_root",
+		typeof(droid_lkm_misc_ks.set_fs_root));
+	DROID_LKM_MISC_THUNK(set_fs_pwd, "set_fs_pwd",
+		typeof(droid_lkm_misc_ks.set_fs_pwd));
 
 	droid_lkm_misc_ks.init_task = (typeof(droid_lkm_misc_ks.init_task))
 		droid_lkm_misc_resolve("init_task");

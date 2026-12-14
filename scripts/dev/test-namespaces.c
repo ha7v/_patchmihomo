@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* gcc -O2 -Wall -Wextra -static test-namespaces.c -o test-namespaces */
+/* gcc -O2 -Wall -Wextra -pthread -static test-namespaces.c -o test-namespaces */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <sched.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -176,6 +177,37 @@ static void ipc_proc_lifetime(void)
 	CHECK(!close(fd));
 }
 
+/* Make a failed split observable from the other thread. */
+static void *reject_unshare(void *arg)
+{
+	int fd = *(int *)arg;
+	int shared = CLONE_FILES | CLONE_FS | CLONE_SYSVSEM;
+
+	CHECK(unshare(shared | CLONE_NEWUTS | CLONE_PARENT) == -1 && errno == EINVAL);
+	CHECK(unshare(shared | CLONE_NEWPID) == -1 && errno == EINVAL);
+	CHECK(!close(fd));
+	CHECK(!chdir("/tmp"));
+	return NULL;
+}
+
+static void userns_unshare_atomic(void)
+{
+	pthread_t thread;
+	int fd;
+	ino_t uts;
+
+	CHECK(!unshare(CLONE_NEWUSER));
+	CHECK(!chdir("/"));
+	uts = ns_inode("/proc/self/ns/uts");
+	fd = open("/", O_RDONLY | O_DIRECTORY);
+	CHECK(fd >= 0);
+	CHECK(!pthread_create(&thread, NULL, reject_unshare, &fd));
+	CHECK(!pthread_join(thread, NULL));
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	CHECK(ns_inode(".") == ns_inode("/tmp"));
+	CHECK(ns_inode("/proc/self/ns/uts") == uts);
+}
+
 int main(int argc, char **argv)
 {
 	static const struct {
@@ -187,6 +219,7 @@ int main(int argc, char **argv)
 		{ "message_totals", message_totals },
 		{ "ipc_file_lifetime", ipc_file_lifetime },
 		{ "ipc_proc_lifetime", ipc_proc_lifetime },
+		{ "userns_unshare_atomic", userns_unshare_atomic },
 	};
 	unsigned int i, count = 0, failed = 0;
 
@@ -195,6 +228,9 @@ int main(int argc, char **argv)
 		bool ok;
 
 		if (argc > 1 && strcmp(argv[1], tests[i].name))
+			continue;
+		if (tests[i].run == userns_unshare_atomic && argc == 1 &&
+		    access("/proc/droid_lkm_misc/status", F_OK))
 			continue;
 		child = fork();
 		if (!child) {

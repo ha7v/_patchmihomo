@@ -21,9 +21,12 @@ extern u32 droid_lkm_misc_task_atomic_flags_off;
 extern u32 droid_lkm_misc_fs_users_off;
 extern u32 droid_lkm_misc_mntns_ns_off;
 extern u32 droid_lkm_misc_mntns_user_ns_off;
+extern u32 droid_lkm_misc_utsns_ns_off;
 extern u32 droid_lkm_misc_utsns_user_ns_off;
 extern u32 droid_lkm_misc_netns_user_ns_off;
+extern u32 droid_lkm_misc_cgroupns_ns_off;
 extern u32 droid_lkm_misc_cgroupns_user_ns_off;
+extern u32 droid_lkm_misc_timens_ns_off;
 extern u32 droid_lkm_misc_timens_user_ns_off;
 
 extern bool droid_lkm_misc_task_atomic_flags_ok;
