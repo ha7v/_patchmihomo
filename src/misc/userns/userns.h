@@ -64,9 +64,6 @@ bool droid_lkm_userns_lsm_active(void);
 /* set at init if creds carry an LSM security blob (used by F2 lsm_cred_alloc guard) */
 extern bool droid_lkm_userns_has_cred_security;
 
-/* publish gate: producers do not intercept CLONE_NEWUSER until all hooks are armed */
-extern bool droid_lkm_userns_ready;
-
 /* direct capability evaluator (avoids GUARD_CALLER bypass on kprobe fallback) */
 int droid_lkm_userns_capable(const struct cred *cred,
 			     struct user_namespace *ns,

@@ -54,7 +54,7 @@ bool mount_capable(struct fs_context *fc);
 int chown_common(const struct path *path, uid_t user, gid_t group);
 
 bool droid_lkm_userns_has_cred_security;
-bool droid_lkm_userns_ready;
+static bool droid_lkm_userns_ready;
 
 static struct ds_hook droid_lkm_userns_unshare_hook;
 static struct ds_hook droid_lkm_userns_creds_hook;
@@ -453,7 +453,7 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_unshare_wrap(unsigned long
 		return -EINVAL;
 	}
 
-	if (!READ_ONCE(droid_lkm_userns_ready) ||
+	if (!smp_load_acquire(&droid_lkm_userns_ready) ||
 	    (!(flags & CLONE_NEWUSER) &&
 	     (!(flags & USERNS_NEW_FLAGS) || !droid_lkm_userns_of(current)))) {
 		ret = orig(flags);
@@ -540,7 +540,7 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_creds_wrap(struct task_str
 		return -EINVAL;
 	}
 
-	if (!(clone_flags & CLONE_NEWUSER) || !READ_ONCE(droid_lkm_userns_ready)) {
+	if (!(clone_flags & CLONE_NEWUSER) || !smp_load_acquire(&droid_lkm_userns_ready)) {
 		ret = orig(p, clone_flags);
 		ds_hook_leave(&droid_lkm_userns_creds_hook);
 		return ret;
@@ -997,7 +997,7 @@ int droid_lkm_userns_hooks_init(void)
 	const char *putcred_sym;
 	int ret;
 
-	WRITE_ONCE(droid_lkm_userns_ready, false);
+	smp_store_release(&droid_lkm_userns_ready, false);
 	droid_lkm_userns_has_cred_security = cred && cred->security;
 
 	/*
@@ -1204,7 +1204,7 @@ int droid_lkm_userns_hooks_init(void)
 		goto out_creds;
 
 	smp_wmb();
-	WRITE_ONCE(droid_lkm_userns_ready, true);
+	smp_store_release(&droid_lkm_userns_ready, true);
 	droid_lkm_misc_info("userns hooks installed\n");
 	return 0;
 
@@ -1252,7 +1252,7 @@ out_seccap:
 
 void droid_lkm_userns_hooks_exit(void)
 {
-	WRITE_ONCE(droid_lkm_userns_ready, false);
+	smp_store_release(&droid_lkm_userns_ready, false);
 	smp_wmb();
 
 	droid_lkm_userns_unhook(&droid_lkm_userns_unshare_hook,
