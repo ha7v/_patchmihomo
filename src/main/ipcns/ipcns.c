@@ -278,7 +278,7 @@ static void ipcns_release(struct droid_lkm_ipcns_entry *e)
 		ds_free_ipc_ns(ns);
 	}
 	if (atomic_dec_and_test(&droid_lkm_ipcns_count))
-		droid_lkm_reaper_wake();
+		droid_lkm_keepalive_changed();
 }
 
 /* Like free_ipc() in ipc/namespace.c, amortize the grace period over a batch. */

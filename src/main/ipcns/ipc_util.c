@@ -517,7 +517,7 @@ void ipc_rmid(struct ipc_ids *ids, struct kern_ipc_perm *ipcp)
 	WARN_ON_ONCE(idr_remove(&ids->ipcs_idr, idx) != ipcp);
 	ids->in_use--;
 	if (!ids->in_use && ipc_host_ids(ids))
-		droid_lkm_reaper_wake();
+		droid_lkm_keepalive_changed();
 	ipcp->deleted = true;
 
 	if (unlikely(idx == ids->max_idx)) {
