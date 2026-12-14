@@ -272,7 +272,7 @@ droid_lkm_userns_seccap_eval(const struct cred *cred, struct user_namespace *ns,
 	 */
 	if (ns == droid_lkm_userns_init_uns) {
 		if (cap == CAP_SYS_CHROOT && in_task() && cred &&
-		    cred == current_cred() &&
+		    cred == droid_lkm_misc_task_cred(current) &&
 		    droid_lkm_userns_in_chroot(current, cred)) {
 			cred_u = droid_lkm_userns_from_ns(cred->user_ns);
 			if (cred_u &&
@@ -372,7 +372,8 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_nsproxy_wrap(unsigned long
 						   struct cred *new_cred,
 						   struct fs_struct *new_fs)
 {
-	const struct cred *cred = new_cred ? new_cred : current_cred();
+	const struct cred *cred = new_cred ? new_cred :
+		droid_lkm_misc_task_cred(current);
 	struct droid_lkm_userns *u = cred ? droid_lkm_userns_from_ns(cred->user_ns) : NULL;
 	struct nsproxy *nsp;
 	typeof(droid_lkm_userns_nsproxy_orig) orig = DROID_LKM_USERNS_ORIG(nsproxy);
@@ -584,7 +585,7 @@ DROID_LKM_ENTRY __nocfi noinline bool droid_lkm_userns_inodecap_wrap(DROID_LKM_I
 	if (!u)
 		return false;
 
-	if (!cap_raised(current_cred()->cap_effective, cap))
+	if (!cap_raised(droid_lkm_misc_task_cred(current)->cap_effective, cap))
 		return false;
 
 	return droid_lkm_userns_has_mapping(u, __kuid_val(inode->i_uid), true) &&
@@ -610,7 +611,8 @@ DROID_LKM_ENTRY __nocfi noinline bool droid_lkm_userns_mountcap_wrap(struct fs_c
 	if (!fc || !fc->fs_type || (fc->fs_type->fs_flags & FS_USERNS_MOUNT))
 		return false;
 
-	if (!cap_raised(current_cred()->cap_effective, CAP_SYS_ADMIN))
+	if (!cap_raised(droid_lkm_misc_task_cred(current)->cap_effective,
+			CAP_SYS_ADMIN))
 		return false;
 
 	u = droid_lkm_userns_from_ns(fc->user_ns);
@@ -793,7 +795,7 @@ droid_lkm_userns_chroot_wrap(const struct pt_regs *regs)
 		return -EFAULT;
 	}
 
-	cred = current_cred();
+	cred = droid_lkm_misc_task_cred(current);
 	u = cred ? droid_lkm_userns_from_ns(cred->user_ns) : NULL;
 	if (!u) {
 		ret = orig(regs);
@@ -952,12 +954,12 @@ static void droid_lkm_userns_unhook(struct ds_hook *h, void **orig)
 
 int droid_lkm_userns_hooks_init(void)
 {
+	const struct cred *cred = droid_lkm_misc_task_cred(current);
 	const char *putcred_sym;
 	int ret;
 
 	WRITE_ONCE(droid_lkm_userns_ready, false);
-	droid_lkm_userns_has_cred_security =
-		(current_cred() && current_cred()->security != NULL);
+	droid_lkm_userns_has_cred_security = cred && cred->security;
 
 	/*
 	 * Step 1: Install reversible enforcement & chown hooks first (while

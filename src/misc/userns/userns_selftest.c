@@ -84,9 +84,10 @@ static void droid_lkm_userns_selftest_skip(const char *what, const char *why)
  * the sample: a user namespace of this module's making, a uts namespace recording it as
  * owner, and a mount namespace recording it as owner (the exact condition required for may_mount)
  */
-static int __nocfi droid_lkm_userns_selftest_thread(void *unused)
+static __nocfi noinline int droid_lkm_userns_selftest_thread(void *unused)
 {
 	struct droid_lkm_userns *u;
+	const struct cred *cred;
 	int ret;
 
 	if (droid_lkm_userns_of(current))
@@ -94,9 +95,10 @@ static int __nocfi droid_lkm_userns_selftest_thread(void *unused)
 
 	ret = droid_lkm_userns_selftest_unshare(CLONE_NEWUSER);
 	u = droid_lkm_userns_of(current);
+	cred = droid_lkm_misc_task_cred(current);
 
 	if (!u && ret == -EPERM && (current->flags & PF_KTHREAD) &&
-	    uid_eq(current_euid(), GLOBAL_ROOT_UID)) {
+	    uid_eq(cred->euid, GLOBAL_ROOT_UID)) {
 		/*
 		 * record what the anchor actually saw. A refused sample is either the rule
 		 * working on a context no container uses, or a capability decision this module
@@ -105,11 +107,11 @@ static int __nocfi droid_lkm_userns_selftest_thread(void *unused)
 		 * later and a two word array before that, and this module builds for both.
 		 */
 		droid_lkm_misc_warn("selftest: kthread sample refused, euid=%u ns_setuid=%d ns_setgid=%d eff_setuid=%d eff_sysadmin=%d\n",
-				    __kuid_val(current_euid()),
+				    __kuid_val(cred->euid),
 				    ns_capable(&init_user_ns, CAP_SETUID),
 				    ns_capable(&init_user_ns, CAP_SETGID),
-				    cap_raised(current_cred()->cap_effective, CAP_SETUID),
-				    cap_raised(current_cred()->cap_effective, CAP_SYS_ADMIN));
+				    cap_raised(cred->cap_effective, CAP_SETUID),
+				    cap_raised(cred->cap_effective, CAP_SYS_ADMIN));
 		droid_lkm_userns_selftest_skip("unshare(CLONE_NEWUSER)",
 					       "no init caps in a kthread");
 		goto out;

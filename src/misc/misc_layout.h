@@ -39,7 +39,7 @@ static inline const struct cred *droid_lkm_misc_task_cred(const struct task_stru
 {
 	if (!task)
 		return NULL;
-	return *(const struct cred **)((char *)task + droid_lkm_misc_task_cred_off);
+	return READ_ONCE(*(const struct cred **)((char *)task + droid_lkm_misc_task_cred_off));
 }
 
 static inline const struct cred *droid_lkm_misc_task_real_cred(const struct task_struct *task)
