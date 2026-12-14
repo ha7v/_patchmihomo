@@ -459,6 +459,7 @@ DROID_LKM_ENTRY __nocfi noinline struct fs_context *
 droid_lkm_userns_fsctx_wrap(struct file_system_type *type, unsigned int sb_flags)
 {
 	struct fs_context *fc;
+	struct droid_lkm_userns *u;
 	typeof(droid_lkm_userns_fsctx_orig) orig = ds_hook_call_orig(
 		&droid_lkm_userns_fsctx_hook, droid_lkm_userns_fsctx_orig);
 
