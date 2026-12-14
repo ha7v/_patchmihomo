@@ -218,9 +218,13 @@ struct ns_stats {
 static struct ns_stats drained_stats(void)
 {
 	struct ns_stats s = { 0 };
-	int attempt;
+	unsigned int lowest = UINT32_MAX;
+	int stalled = 0;
 
-	for (attempt = 0; attempt < 300; attempt++) {
+	/* The outer alarm bounds total runtime. Slow TCG can spend more than
+	 * six seconds draining a batch, so time out on lack of progress.
+	 */
+	while (stalled < 120) {
 		FILE *f = fopen("/proc/droid_lkm/features", "r");
 		char line[512];
 		bool pid = false, ipc = false;
@@ -237,7 +241,13 @@ static struct ns_stats drained_stats(void)
 		CHECK(!fclose(f) && pid && ipc);
 		if (!s.busy && !s.tracked && !s.pending)
 			return s;
-		usleep(20000);
+		if (s.tracked < lowest) {
+			lowest = s.tracked;
+			stalled = 0;
+		} else {
+			stalled++;
+		}
+		usleep(50000);
 	}
 	fprintf(stderr, "drain timeout pid_busy=%u ipc=%u pending=%u\n",
 		s.busy, s.tracked, s.pending);
