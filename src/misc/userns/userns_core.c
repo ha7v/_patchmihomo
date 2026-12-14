@@ -247,6 +247,7 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 #endif
 	INIT_LIST_HEAD(&u->link);
 	refcount_set(&u->count, 1);
+	seqcount_init(&u->map_seq);
 	INIT_WORK(&u->work, droid_lkm_userns_free_work);
 	if (parent) {
 		if (!droid_lkm_userns_get(parent)) {

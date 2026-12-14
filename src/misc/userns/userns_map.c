@@ -41,7 +41,6 @@ static u32 droid_lkm_map_id_range_down(struct uid_gid_map *map, u32 id, u32 coun
 {
 	unsigned int extents = map->nr_extents;
 
-	smp_rmb();
 	if (extents > UID_GID_MAP_MAX_BASE_EXTENTS)
 		return DROID_LKM_UID_UNMAPPED;
 
@@ -68,35 +67,47 @@ static u32 droid_lkm_map_id_up(struct uid_gid_map *map, u32 id)
 {
 	unsigned int extents = map->nr_extents;
 
-	smp_rmb();
 	if (extents > UID_GID_MAP_MAX_BASE_EXTENTS)
 		return DROID_LKM_UID_UNMAPPED;
 
 	return droid_lkm_map_id_up_base(extents, map, id);
 }
 
-static struct uid_gid_map *droid_lkm_userns_map(const struct droid_lkm_userns *u,
-						bool is_uid)
+/* Only inline extents are accepted. Copy before translating or formatting. */
+void droid_lkm_userns_map_snapshot(const struct droid_lkm_userns *u, bool is_uid,
+				    struct uid_gid_map *copy)
 {
-	return (struct uid_gid_map *)(is_uid ? &u->uns.uid_map :
-						 &u->uns.gid_map);
+	const struct uid_gid_map *map = is_uid ? &u->uns.uid_map : &u->uns.gid_map;
+	unsigned int seq;
+
+	do {
+		seq = read_seqcount_begin(&u->map_seq);
+		*copy = *map;
+	} while (read_seqcount_retry(&u->map_seq, seq));
 }
 
 u32 droid_lkm_userns_map_down(const struct droid_lkm_userns *u, u32 id, bool is_uid)
 {
-	return droid_lkm_map_id_range_down(droid_lkm_userns_map(u, is_uid), id, 1);
+	struct uid_gid_map map;
+
+	droid_lkm_userns_map_snapshot(u, is_uid, &map);
+	return droid_lkm_map_id_range_down(&map, id, 1);
 }
 
 u32 droid_lkm_userns_map_up(const struct droid_lkm_userns *u, u32 id, bool is_uid)
 {
-	return droid_lkm_map_id_up(droid_lkm_userns_map(u, is_uid), id);
+	struct uid_gid_map map;
+
+	droid_lkm_userns_map_snapshot(u, is_uid, &map);
+	return droid_lkm_map_id_up(&map, id);
 }
 
 /* a lower id as written in the parent's namespace, translated to the global space */
 u32 droid_lkm_userns_map_parent_down(const struct droid_lkm_userns *u, u32 id,
 				     u32 count, bool is_uid)
 {
-	struct user_namespace *parent = u->uns.parent ? u->uns.parent : droid_lkm_userns_init_uns;
+	struct droid_lkm_userns *parent = droid_lkm_userns_from_ns(u->uns.parent);
+	struct uid_gid_map map;
 
 	if (!count || (u64)id + count > 4294967295ULL)
 		return DROID_LKM_USERNS_ID_UNMAPPED;
@@ -105,10 +116,11 @@ u32 droid_lkm_userns_map_parent_down(const struct droid_lkm_userns *u, u32 id,
 	 * in kernels with CONFIG_USER_NS disabled, init_user_ns.uid_map.nr_extents is 0.
 	 * In the initial user namespace, all IDs are already global 1:1.
 	 */
-	if (!parent || parent == droid_lkm_userns_init_uns || !droid_lkm_userns_is_ours(parent))
+	if (!parent)
 		return id;
 
-	return droid_lkm_map_id_range_down(is_uid ? &parent->uid_map : &parent->gid_map, id, count);
+	droid_lkm_userns_map_snapshot(parent, is_uid, &map);
+	return droid_lkm_map_id_range_down(&map, id, count);
 }
 
 bool droid_lkm_userns_map_ok(const struct droid_lkm_userns *u, u32 id, bool is_uid)
@@ -188,6 +200,7 @@ void droid_lkm_userns_map_selftest(void)
 	int pass;
 
 	memset(&probe, 0, sizeof(probe));
+	seqcount_init(&probe.map_seq);
 
 	/* empty map: nothing maps, in either direction, for either id space */
 	for (pass = 0; pass < 2; pass++) {
@@ -243,6 +256,7 @@ void droid_lkm_userns_map_selftest(void)
 	 * over a host owned inode meaningful
 	 */
 	memset(&probe, 0, sizeof(probe));
+	seqcount_init(&probe.map_seq);
 	probe.uns.owner = KUIDT_INIT(1000);
 	probe.uns.group = KGIDT_INIT(1000);
 	if (!droid_lkm_userns_map_confine(&probe))
@@ -274,6 +288,7 @@ void droid_lkm_userns_map_selftest(void)
 
 	/* multi-extent map: container subuid layout (0->1000 count 1, 1->100000 count 65536) */
 	memset(&probe, 0, sizeof(probe));
+	seqcount_init(&probe.map_seq);
 	probe.uns.uid_map.extent[0].first = 0;
 	probe.uns.uid_map.extent[0].lower_first = 1000;
 	probe.uns.uid_map.extent[0].count = 1;

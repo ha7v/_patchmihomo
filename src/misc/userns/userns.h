@@ -13,6 +13,7 @@
 #include <linux/user_namespace.h>
 #include <linux/proc_ns.h>
 #include <linux/refcount.h>
+#include <linux/seqlock.h>
 #include <linux/version.h>
 
 #include <linux/workqueue.h>
@@ -40,6 +41,7 @@ struct user_namespace *droid_lkm_userns_mntns_owner(struct mnt_namespace *mnt_ns
  */
 struct droid_lkm_userns {
 	struct user_namespace uns;
+	seqcount_t map_seq;
 	struct list_head link;
 	refcount_t count;
 	struct rcu_head rcu;
@@ -131,6 +133,8 @@ bool droid_lkm_userns_is_resident(void);
 /* an id no namespace maps, the same value map_id_up() returns */
 #define DROID_LKM_USERNS_ID_UNMAPPED ((u32)-1)
 
+void droid_lkm_userns_map_snapshot(const struct droid_lkm_userns *u, bool is_uid,
+				    struct uid_gid_map *copy);
 u32 droid_lkm_userns_map_down(const struct droid_lkm_userns *u, u32 id, bool is_uid);
 u32 droid_lkm_userns_map_up(const struct droid_lkm_userns *u, u32 id, bool is_uid);
 u32 droid_lkm_userns_map_parent_down(const struct droid_lkm_userns *u, u32 id,
