@@ -58,7 +58,15 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_cap_wrap(const struct cred
 	ret = orig(cred, targ_ns, cap, opts);
 	ds_hook_leave(&droid_lkm_userns_cap_hook);
 
-	if (ret && cred && cred->user_ns != droid_lkm_userns_init_uns &&
+	if (ret)
+		droid_lkm_userns_trace_denied(cred, targ_ns, cap, caller);
+	return ret;
+}
+
+void droid_lkm_userns_trace_denied(const struct cred *cred, struct user_namespace *targ_ns,
+				   int cap, unsigned long caller)
+{
+	if (cred && cred->user_ns != droid_lkm_userns_init_uns &&
 	    !atomic_xchg(&droid_lkm_userns_cap_busy, 1)) {
 		char name[128] = "<unknown>";
 
@@ -69,15 +77,14 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_cap_wrap(const struct cred
 			name, caller);
 		atomic_set(&droid_lkm_userns_cap_busy, 0);
 	}
-
-	return ret;
 }
 
 int droid_lkm_userns_captrace_init(void)
 {
 	int ret;
 
-	if (!droid_lkm_userns_captrace_on)
+	/* Full LTO already samples this callback in the enforcement hook. */
+	if (!droid_lkm_userns_captrace_on || IS_ENABLED(CONFIG_LTO_CLANG_FULL))
 		return 0;
 
 	if (!droid_lkm_misc_ks.cap_capable) {

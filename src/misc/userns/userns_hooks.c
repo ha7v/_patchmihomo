@@ -261,9 +261,9 @@ droid_lkm_userns_seccap_eval(const struct cred *cred, struct user_namespace *ns,
 	 * CONFIG_USER_NS=n, SYSCALL_DEFINE1(chroot) expands current_user_ns()
 	 * to &init_user_ns. When the calling task is inside our
 	 * __arm64_sys_chroot wrapper with the exact bound cred, translate the
-	 * target namespace back to cred->user_ns and delegate to orig() so the
-	 * entire kernel LSM capable chain (cap_capable + SELinux + BPF LSM)
-	 * still runs verbatim.
+	 * target namespace back to cred->user_ns and delegate to orig(). On
+	 * full LTO this runs inside commoncap and the remaining LSM callbacks
+	 * are still dispatched by the kernel.
 	 */
 	if (ns == droid_lkm_userns_init_uns) {
 		if (cap == CAP_SYS_CHROOT && in_task() && cred &&
@@ -301,6 +301,12 @@ droid_lkm_userns_seccap_eval(const struct cred *cred, struct user_namespace *ns,
 		if (!cred_u->privileged)
 			return -EPERM;
 	}
+
+	/* When called from the LSM chain, leave native namespace comparisons
+	 * to commoncap. No other callback's verdict may be replaced here.
+	 */
+	if (IS_ENABLED(CONFIG_LTO_CLANG_FULL))
+		return orig(cred, ns, cap, opts);
 
 	/*
 	 * Mirrors cap_capable() from security/commoncap.c:
@@ -345,7 +351,7 @@ __nocfi noinline int droid_lkm_userns_capable(const struct cred *cred,
 {
 	typeof(droid_lkm_userns_seccap_orig) orig = DROID_LKM_USERNS_ORIG(seccap);
 
-	if (!orig)
+	if (IS_ENABLED(CONFIG_LTO_CLANG_FULL) || !orig)
 		orig = droid_lkm_misc_ks.security_capable;
 	return droid_lkm_userns_seccap_eval(cred, ns, cap, opts, orig);
 }
@@ -359,6 +365,10 @@ DROID_LKM_ENTRY __nocfi noinline int droid_lkm_userns_seccap_wrap(const struct c
 
 	ret = droid_lkm_userns_seccap_eval(cred, ns, cap, opts, orig);
 	ds_hook_leave(&droid_lkm_userns_seccap_hook);
+	if (IS_ENABLED(CONFIG_LTO_CLANG_FULL) && ret &&
+	    unlikely(droid_lkm_userns_captrace_on))
+		droid_lkm_userns_trace_denied(cred, ns, cap,
+					      (unsigned long)__builtin_return_address(0));
 	return ret;
 }
 
@@ -1019,8 +1029,13 @@ int droid_lkm_userns_hooks_init(void)
 	 * droid_lkm_userns_ready == false so no fake userns can be created yet).
 	 * This avoids splicing irreversible LSM hooks if an earlier hook fails.
 	 */
+	/* Full LTO embeds security_capable() in callers such as chroot().
+	 * Its commoncap callback has the same prototype and remains out of
+	 * line. Use one enforcement hook in either build.
+	 */
 	ret = droid_lkm_userns_hook_install(
-		&droid_lkm_userns_seccap_hook, "security_capable",
+		&droid_lkm_userns_seccap_hook,
+		IS_ENABLED(CONFIG_LTO_CLANG_FULL) ? "cap_capable" : "security_capable",
 		"droid_lkm_userns_seccap_wrap",
 		(void **)&droid_lkm_userns_seccap_orig, DS_HOOK_GUARD_CALLER);
 	if (ret)

@@ -76,6 +76,8 @@ int droid_lkm_userns_owner_init(void);
 void droid_lkm_userns_owner_exit(void);
 
 extern bool droid_lkm_userns_captrace_on;
+void droid_lkm_userns_trace_denied(const struct cred *cred, struct user_namespace *ns,
+				   int cap, unsigned long caller);
 int droid_lkm_userns_captrace_init(void);
 void droid_lkm_userns_captrace_exit(void);
 
