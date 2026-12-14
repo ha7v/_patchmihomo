@@ -82,12 +82,6 @@ struct droid_lkm_misc_ksym {
 
 extern struct droid_lkm_misc_ksym droid_lkm_misc_ks;
 
-/* mirrors the kernel inline, which masks the raw type down to 16 bits */
-static inline int droid_lkm_misc_ipv6_addr_type(const struct in6_addr *addr)
-{
-	return droid_lkm_misc_ks.__ipv6_addr_type(addr) & 0xffff;
-}
-
 int droid_lkm_misc_ksym_init(void);
 void droid_lkm_misc_ksym_probe(void);
 

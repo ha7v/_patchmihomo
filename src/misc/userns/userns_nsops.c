@@ -61,7 +61,7 @@ static void droid_lkm_userns_nsops_put(struct ns_common *ns)
  * CONFIG_USER_NS, which this module refuses to run under. without the commit the install
  * is applied and thrown away, and setns() reports success with nothing changed.
  */
-static int droid_lkm_userns_install(struct nsset *nsset, struct ns_common *ns)
+static __nocfi noinline int droid_lkm_userns_install(struct nsset *nsset, struct ns_common *ns)
 {
 	struct user_namespace *uns = container_of(ns, struct user_namespace, ns);
 	struct droid_lkm_userns *u;
@@ -76,7 +76,7 @@ static int droid_lkm_userns_install(struct nsset *nsset, struct ns_common *ns)
 		return -EINVAL;
 
 	/* reentering the namespace a task already sits in would hand it its own authority again */
-	if (current_cred()->user_ns == &u->uns)
+	if (droid_lkm_misc_task_cred(current)->user_ns == &u->uns)
 		return -EINVAL;
 
 	/* every thread of a group has to agree on its user namespace */
@@ -106,7 +106,8 @@ static int droid_lkm_userns_install(struct nsset *nsset, struct ns_common *ns)
 	 * security_capable chokepoint, which walks the fake chain: the initial namespace's
 	 * root may join any of them and a task may join one below its own
 	 */
-	if (!ns_capable(current_cred()->user_ns, CAP_SYS_ADMIN) ||
+	if (!ns_capable(droid_lkm_misc_task_cred(current)->user_ns,
+			CAP_SYS_ADMIN) ||
 	    !ns_capable(&u->uns, CAP_SYS_ADMIN))
 		return -EPERM;
 

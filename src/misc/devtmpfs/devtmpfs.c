@@ -147,7 +147,7 @@ static struct droid_lkm_devtmpfs_req *droid_lkm_devtmpfs_requests;
 /* mount setup against teardown, so a release cannot kill the superblock mid mount */
 static DEFINE_MUTEX(droid_lkm_devtmpfs_lock);
 
-static struct dentry *droid_lkm_devtmpfs_public_mount(struct file_system_type *fs_type,
+static __nocfi noinline struct dentry *droid_lkm_devtmpfs_public_mount(struct file_system_type *fs_type,
 						      int flags, const char *dev_name,
 						      void *data)
 {
@@ -227,7 +227,7 @@ static int droid_lkm_devtmpfs_submit(struct droid_lkm_devtmpfs_req *req,
 	return req->err;
 }
 
-static int droid_lkm_devtmpfs_create_node(struct device *dev)
+static __nocfi noinline int droid_lkm_devtmpfs_create_node(struct device *dev)
 {
 	const char *tmp = NULL;
 	struct droid_lkm_devtmpfs_req req;
@@ -255,7 +255,7 @@ static int droid_lkm_devtmpfs_create_node(struct device *dev)
 	return droid_lkm_devtmpfs_submit(&req, tmp);
 }
 
-static int droid_lkm_devtmpfs_delete_node(struct device *dev)
+static __nocfi noinline int droid_lkm_devtmpfs_delete_node(struct device *dev)
 {
 	const char *tmp = NULL;
 	struct droid_lkm_devtmpfs_req req;
@@ -309,7 +309,7 @@ static inline void *droid_lkm_devtmpfs_idmap(void)
 #endif
 
 /* walk the name inside the internal mount, create dirs, return the leaf length and its parent */
-static int droid_lkm_devtmpfs_parent(const char *name, struct dentry **parent_out,
+static __nocfi noinline int droid_lkm_devtmpfs_parent(const char *name, struct dentry **parent_out,
 				     const char **leaf_out)
 {
 	struct dentry *parent = dget(droid_lkm_devtmpfs_mnt->mnt_root);
@@ -374,7 +374,7 @@ static int droid_lkm_devtmpfs_parent(const char *name, struct dentry **parent_ou
 	return err;
 }
 
-static int droid_lkm_devtmpfs_handle_create(const char *nodename, umode_t mode,
+static __nocfi noinline int droid_lkm_devtmpfs_handle_create(const char *nodename, umode_t mode,
 					    kuid_t uid, kgid_t gid, struct device *dev)
 {
 	struct dentry *parent, *dentry;
@@ -421,7 +421,7 @@ out_unlock:
 }
 
 /* remove the dirs a node left behind, consumes the reference handed in */
-static void droid_lkm_devtmpfs_prune(struct dentry *dir)
+static __nocfi noinline void droid_lkm_devtmpfs_prune(struct dentry *dir)
 {
 	struct dentry *root = droid_lkm_devtmpfs_mnt->mnt_root;
 
@@ -470,7 +470,7 @@ static int droid_lkm_devtmpfs_mynode(struct device *dev, struct inode *inode,
 	return 1;
 }
 
-static int droid_lkm_devtmpfs_handle_remove(const char *nodename, struct device *dev)
+static __nocfi noinline int droid_lkm_devtmpfs_handle_remove(const char *nodename, struct device *dev)
 {
 	struct dentry *parent, *dentry;
 	const char *leaf;
@@ -543,7 +543,7 @@ static int droid_lkm_devtmpfs_handle(const char *name, umode_t mode, kuid_t uid,
 	return droid_lkm_devtmpfs_handle_remove(name, dev);
 }
 
-static int droid_lkm_devtmpfs_thread_fn(void *p)
+static __nocfi noinline int droid_lkm_devtmpfs_thread_fn(void *p)
 {
 	const struct cred *old_cred = NULL;
 
@@ -710,7 +710,7 @@ static int droid_lkm_devtmpfs_resolve(void)
 	return 0;
 }
 
-int droid_lkm_misc_devtmpfs_init(void)
+__nocfi noinline int droid_lkm_misc_devtmpfs_init(void)
 {
 	char opts[] = "mode=0755";
 	char detail[64];
@@ -812,7 +812,7 @@ out_unmount:
 	return err;
 }
 
-static void droid_lkm_devtmpfs_teardown(void)
+static __nocfi noinline void droid_lkm_devtmpfs_teardown(void)
 {
 	int err;
 

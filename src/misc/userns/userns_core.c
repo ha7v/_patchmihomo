@@ -45,7 +45,7 @@ static inline bool droid_lkm_refcount_dec_and_lock_irqsave(
 	return true;
 }
 
-static void droid_lkm_userns_free_work(struct work_struct *work)
+static __nocfi noinline void droid_lkm_userns_free_work(struct work_struct *work)
 {
 	struct droid_lkm_userns *u = container_of(work, struct droid_lkm_userns, work);
 	struct droid_lkm_userns *parent = NULL;
@@ -171,7 +171,8 @@ static bool droid_lkm_userns_creator_privileged(const struct droid_lkm_userns *p
 		return ns_capable(&init_user_ns, CAP_SETUID) &&
 		       ns_capable(&init_user_ns, CAP_SETGID);
 
-	return parent->privileged && uid_eq(current_euid(), GLOBAL_ROOT_UID);
+	return parent->privileged &&
+	       uid_eq(droid_lkm_misc_task_cred(current)->euid, GLOBAL_ROOT_UID);
 }
 
 static __nocfi noinline bool droid_lkm_userns_is_chrooted(void)
@@ -185,9 +186,10 @@ static __nocfi noinline bool droid_lkm_userns_is_chrooted(void)
  * mirrors create_user_ns(): level, parent, owner, group, flags, empty maps, only the
  * work_struct stays zeroed
  */
-struct droid_lkm_userns *droid_lkm_userns_create(struct droid_lkm_userns *parent)
+__nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_lkm_userns *parent)
 {
 	struct droid_lkm_userns *u;
+	const struct cred *cred;
 	unsigned int inum;
 	bool got_parent = false;
 	int ret, i;
@@ -215,11 +217,11 @@ struct droid_lkm_userns *droid_lkm_userns_create(struct droid_lkm_userns *parent
 	u->level = parent ? parent->level + 1 : 1;
 	u->uns.parent = parent ? &parent->uns : &init_user_ns;
 	u->uns.level = u->level;
-	u->uns.owner = current_euid();
-	u->uns.group = current_egid();
+	cred = droid_lkm_misc_task_cred(current);
+	u->uns.owner = cred->euid;
+	u->uns.group = cred->egid;
 	u->uns.flags = (parent ? parent->uns.flags : USERNS_INIT_FLAGS);
-	u->uns.parent_could_setfcap = cap_raised(current_cred()->cap_effective,
-						 CAP_SETFCAP);
+	u->uns.parent_could_setfcap = cap_raised(cred->cap_effective, CAP_SETFCAP);
 	u->uns.ns.inum = inum;
 	u->uns.ns.ops = droid_lkm_userns_ops();
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)

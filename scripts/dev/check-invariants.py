@@ -7,7 +7,7 @@ will NOT catch, including:
     wrappers, hk_redir_install_at targets, syscall slot handlers, and IPC thunks
   - Missing __nocfi on functions calling hook trampolines (*_orig / orig /
     droid_lkm_orig_*) or kallsyms-resolved function pointers (droid_lkm_ks.*,
-    dlc_vendor_syms.*, and file-local symbol-bound function pointers)
+    misc/devtmpfs tables, dlc_vendor_syms.*, and file-local function pointers)
   - Direct kallrecon_klp() calls bypassing hidden-symbol/shim guards
   - Cross-kernel ABI regressions (raw MODULE_IMPORT_NS, direct ns_common::ops)
   - Missing .write = hk_write_kernel in struct hk_cfg (MTK fixmap protection)
@@ -575,7 +575,10 @@ def check_hook_and_slot_entries(
 # Rule 2: KCFI __nocfi enforcement on ALL trampoline & ksym indirect callers
 # ---------------------------------------------------------------------------
 
-def collect_sym_bound_fnptrs(no_comments: str, masked: str) -> Set[str]:
+KSYM_TABLE = r"(?:dlc_vendor_syms|droid_lkm_(?:(?:misc|devtmpfs)_)?ks)"
+
+
+def collect_sym_bound_fnptrs(masked: str) -> Set[str]:
     """Identify file-local/local function pointer identifiers bound via *_sym()
     or hook .orig fields, or explicitly declared as `(*name)(...)`."""
     ptrs: Set[str] = set()
@@ -585,7 +588,7 @@ def collect_sym_bound_fnptrs(no_comments: str, masked: str) -> Set[str]:
         r"(?:droid_lkm_sym|ds_compat_sym|droid_lkm_misc_sym)\s*\(",
         re.S,
     )
-    for m in pat_assign.finditer(no_comments):
+    for m in pat_assign.finditer(masked):
         ptrs.add(m.group(1))
 
     pat_orig_assign = re.compile(
@@ -598,7 +601,7 @@ def collect_sym_bound_fnptrs(no_comments: str, masked: str) -> Set[str]:
 
     pat_symtab_copy = re.compile(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\([^;]*\)\s*)?"
-        r"(?:dlc_vendor_syms|droid_lkm_ks)\.[A-Za-z0-9_]+",
+        rf"{KSYM_TABLE}\s*\.\s*[A-Za-z0-9_]+",
         re.S,
     )
     for m in pat_symtab_copy.finditer(masked):
@@ -606,6 +609,21 @@ def collect_sym_bound_fnptrs(no_comments: str, masked: str) -> Set[str]:
 
     # Also ignore common non-fnptr locals like `addr`, `sym_addr`, `ret`
     ptrs -= {"addr", "sym_addr", "fn_addr", "ret", "val", "p", "raw_text"}
+    return ptrs
+
+
+def collect_file_scope_fnptrs(masked: str) -> Set[str]:
+    """Collect raw function pointers, excluding callback parameters and locals."""
+    # A resolver's void ** slot can also point to a typedef or a table field.
+    ptrs = set(re.findall(
+        r"\(\s*void\s*\*\s*\*\s*\)\s*&\s*(\w+(?:\.\w+)*)\b", masked
+    ))
+    decl = re.compile(
+        r"\bstatic\s+[^;{}()=]+\(\s*\*\s*(\w+)\s*\)\s*\([^;{}]*\)\s*;"
+    )
+    for m in decl.finditer(masked):
+        if masked.count("{", 0, m.start()) == masked.count("}", 0, m.start()):
+            ptrs.add(m.group(1))
     return ptrs
 
 
@@ -623,8 +641,7 @@ def check_kcfi_indirect_calls(
         r"\b(?:"
         r"([A-Za-z_][A-Za-z0-9_]*_orig)\s*\(|"
         r"(droid_lkm_orig(?:32)?_[A-Za-z0-9_]+)\s*\(|"
-        r"(droid_lkm_ks\.[A-Za-z_][A-Za-z0-9_]*)\s*\(|"
-        r"(dlc_vendor_syms\.[A-Za-z_][A-Za-z0-9_]*)\s*\(|"
+        rf"({KSYM_TABLE}\s*\.\s*\w+)\s*\(|"
         r"\(\s*\*\s*(orig)\s*\)\s*\("
         r")"
     )
@@ -634,10 +651,11 @@ def check_kcfi_indirect_calls(
     checked = 0
     for p in c_files:
         r = rel(p, root)
-        no_comments, masked, funcs = parsed[p]
-        bound_ptrs = collect_sym_bound_fnptrs(no_comments, masked)
+        _, masked, funcs = parsed[p]
+        bound_ptrs = collect_sym_bound_fnptrs(masked)
+        bound_ptrs |= collect_file_scope_fnptrs(masked)
         bound_pat = (
-            re.compile(r"\b(" + "|".join(re.escape(x) for x in sorted(bound_ptrs)) + r")\s*\(")
+            re.compile(r"(?<![.>])\b(" + "|".join(map(re.escape, sorted(bound_ptrs))) + r")\s*\(")
             if bound_ptrs
             else None
         )
@@ -1434,8 +1452,74 @@ def run_self_test() -> int:
             """,
             set(),
         ),
+        (
+            "misc_symbol_tables_require_nocfi",
+            "src/misc/devtmpfs/devtmpfs.c",
+            """
+            static int bad_misc(struct mutex *lock)
+            {
+                droid_lkm_misc_ks.commit_creds(0);
+                droid_lkm_devtmpfs_ks.mutex_lock(lock);
+                return 0;
+            }
+            """,
+            {"kcfi-call-missing-nocfi"},
+        ),
+        (
+            "misc_void_slot_bound_file_pointer_requires_nocfi",
+            "src/misc/userns/userns_proc.c",
+            """
+            static int (*droid_lkm_userns_proc_lookup)(int);
+            static int resolve(void)
+            {
+                struct { const char *name; void **slot; } syms[] = {
+                    { "proc_lookup", (void **)&droid_lkm_userns_proc_lookup },
+                };
+                *syms[0].slot = (void *)droid_lkm_misc_sym(syms[0].name);
+                return 0;
+            }
+            static int bad_lookup(void)
+            {
+                return droid_lkm_userns_proc_lookup(1);
+            }
+            """,
+            {"kcfi-call-missing-nocfi"},
+        ),
+        (
+            "misc_void_slot_bound_file_pointer_with_nocfi",
+            "src/misc/userns/userns_proc.c",
+            """
+            static int (*droid_lkm_userns_proc_lookup)(int);
+            static int resolve(void)
+            {
+                struct { const char *name; void **slot; } syms[] = {
+                    { "proc_lookup", (void **)&droid_lkm_userns_proc_lookup },
+                };
+                *syms[0].slot = (void *)droid_lkm_misc_sym(syms[0].name);
+                return 0;
+            }
+            static __nocfi noinline int good_lookup(void)
+            {
+                return droid_lkm_userns_proc_lookup(1);
+            }
+            """,
+            set(),
+        ),
     ]
 
+    for name, declaration, call in (
+        ("misc_table", "", "droid_lkm_misc_ks.commit_creds(c)"),
+        ("devtmpfs_table", "", "droid_lkm_devtmpfs_ks.lookup_one_len(s, p, n)"),
+        ("static_ptr", "static struct inode *(*make_inode)(void);", "make_inode()"),
+        ("slot_typedef", "static fn_t fn; static void **slot = (void **)&fn;", "fn()"),
+        ("table_alias", "", "fn_t fn = droid_lkm_misc_ks.prepare_creds; fn()"),
+    ):
+        for attrs in ("", "__nocfi noinline"):
+            cases.append((
+                name + ("_ok" if attrs else "_bad"), "src/misc/sample.c",
+                f"{declaration} static {attrs} void test(void) {{ {call}; }}",
+                set() if attrs else {"kcfi-call-missing-nocfi"},
+            ))
     failures = 0
     for cname, relpath, src, expected_rules in cases:
         with tempfile.TemporaryDirectory(prefix="dlkm_selftest_") as td:
@@ -1443,7 +1527,11 @@ def run_self_test() -> int:
             fpath = troot / relpath
             fpath.parent.mkdir(parents=True, exist_ok=True)
             fpath.write_text(src, encoding="utf-8")
-            findings, _ = run_checks(root=troot, include_misc=False, managed_override=managed)
+            findings, _ = run_checks(
+                root=troot,
+                include_misc=relpath.startswith("src/misc/"),
+                managed_override=managed,
+            )
             got_rules = {f.rule for f in findings}
             if got_rules != expected_rules:
                 failures += 1

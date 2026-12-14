@@ -175,7 +175,7 @@ static int droid_lkm_userns_mnt_ops_resolve(void)
 	return 0;
 }
 
-__nocfi struct user_namespace *droid_lkm_userns_mntns_owner(struct mnt_namespace *mnt_ns)
+__nocfi noinline struct user_namespace *droid_lkm_userns_mntns_owner(struct mnt_namespace *mnt_ns)
 {
 	struct ns_common *ns;
 
@@ -186,7 +186,7 @@ __nocfi struct user_namespace *droid_lkm_userns_mntns_owner(struct mnt_namespace
 	return droid_lkm_userns_mnt_owner(ns);
 }
 
-static __nocfi int droid_lkm_userns_mnt_own(struct mnt_namespace *mnt_ns,
+static __nocfi noinline int droid_lkm_userns_mnt_own(struct mnt_namespace *mnt_ns,
 					    struct user_namespace *want)
 {
 	struct droid_lkm_userns *u = droid_lkm_userns_from_ns(want);

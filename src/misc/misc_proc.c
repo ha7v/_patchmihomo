@@ -280,7 +280,7 @@ static int droid_lkm_misc_proc_resolve(void)
 	return 0;
 }
 
-int droid_lkm_misc_proc_init(void)
+__nocfi noinline int droid_lkm_misc_proc_init(void)
 {
 	int ret;
 
@@ -315,7 +315,7 @@ int droid_lkm_misc_proc_init(void)
 	return 0;
 }
 
-void droid_lkm_misc_proc_exit(void)
+__nocfi noinline void droid_lkm_misc_proc_exit(void)
 {
 	if (!droid_lkm_misc_dir)
 		return;

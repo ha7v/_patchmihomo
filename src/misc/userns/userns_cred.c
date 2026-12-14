@@ -44,7 +44,7 @@ void droid_lkm_userns_cred_fail_closed(struct cred *new)
 	WRITE_ONCE(new->user_ns, droid_lkm_userns_init_uns);
 }
 
-int droid_lkm_userns_install_cred(struct cred *new, struct droid_lkm_userns *u)
+__nocfi noinline int droid_lkm_userns_install_cred(struct cred *new, struct droid_lkm_userns *u)
 {
 	struct droid_lkm_userns *old_u;
 	bool same_ns;
@@ -119,7 +119,7 @@ int droid_lkm_userns_install_cred(struct cred *new, struct droid_lkm_userns *u)
 	return 0;
 }
 
-int droid_lkm_userns_install_current(struct droid_lkm_userns *u)
+__nocfi noinline int droid_lkm_userns_install_current(struct droid_lkm_userns *u)
 {
 	struct cred *new;
 	int ret;
