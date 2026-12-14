@@ -13,7 +13,7 @@
 #include <linux/refcount.h>
 #include <linux/user_namespace.h>
 
-#include <linux/spinlock.h>
+#include <linux/atomic.h>
 #include <linux/workqueue.h>
 #include <linux/rcupdate.h>
 
@@ -26,23 +26,18 @@
 
 #define DROID_LKM_USERNS_MAX 1024
 
-static LIST_HEAD(droid_lkm_userns_list);
-static DEFINE_SPINLOCK(droid_lkm_userns_lock);
-static unsigned int droid_lkm_userns_count;
+static atomic_t droid_lkm_userns_count = ATOMIC_INIT(0);
 static bool droid_lkm_userns_resident;
 
-static inline bool droid_lkm_refcount_dec_and_lock_irqsave(
-	refcount_t *r, spinlock_t *lock, unsigned long *flags)
+static bool userns_reserve(void)
 {
-	if (refcount_dec_not_one(r))
-		return false;
+	int count = atomic_read(&droid_lkm_userns_count);
 
-	spin_lock_irqsave(lock, *flags);
-	if (!refcount_dec_and_test(r)) {
-		spin_unlock_irqrestore(lock, *flags);
-		return false;
+	while (count < DROID_LKM_USERNS_MAX) {
+		if (atomic_try_cmpxchg(&droid_lkm_userns_count, &count, count + 1))
+			return true;
 	}
-	return true;
+	return false;
 }
 
 static __nocfi noinline void droid_lkm_userns_free_work(struct work_struct *work)
@@ -82,21 +77,12 @@ struct droid_lkm_userns *droid_lkm_userns_get(struct droid_lkm_userns *u)
 
 void droid_lkm_userns_put(struct droid_lkm_userns *u)
 {
-	unsigned long flags;
-
-	if (!u)
+	if (!u || !refcount_dec_and_test(&u->count))
 		return;
 
-	if (droid_lkm_refcount_dec_and_lock_irqsave(&u->count, &droid_lkm_userns_lock, &flags)) {
-		list_del_init(&u->link);
-		if (droid_lkm_userns_count > 0)
-			droid_lkm_userns_count--;
-		spin_unlock_irqrestore(&droid_lkm_userns_lock, flags);
-
-		/* Clear any surviving fake pid_namespace->user_ns before RCU free */
-		droid_lkm_pidns_detach_user_ns(&u->uns);
-		droid_lkm_userns_queue_rcu_free(u);
-	}
+	droid_lkm_pidns_detach_user_ns(&u->uns);
+	atomic_dec(&droid_lkm_userns_count);
+	droid_lkm_userns_queue_rcu_free(u);
 }
 
 bool droid_lkm_userns_is_ours(const struct user_namespace *uns)
@@ -182,10 +168,6 @@ static __nocfi noinline bool droid_lkm_userns_is_chrooted(void)
 	return droid_lkm_misc_ks.current_chrooted();
 }
 
-/*
- * mirrors create_user_ns(): level, parent, owner, group, flags, empty maps, only the
- * work_struct stays zeroed
- */
 __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_lkm_userns *parent)
 {
 	struct droid_lkm_userns *u;
@@ -194,7 +176,7 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 	bool got_parent = false, privileged;
 	int ret, i;
 
-	if (parent && parent->level > 32)
+	if (parent && parent->uns.level > 32)
 		return ERR_PTR(-EINVAL);
 
 	/*
@@ -209,19 +191,20 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 	if (!privileged && !droid_lkm_misc_task_atomic_flags_ok)
 		return ERR_PTR(-EPERM);
 
+	if (!userns_reserve())
+		return ERR_PTR(-ENOSPC);
 	u = kzalloc(sizeof(*u), GFP_KERNEL);
-	if (!u)
-		return ERR_PTR(-ENOMEM);
-
-	ret = droid_lkm_misc_ks.proc_alloc_inum(&inum);
-	if (ret) {
-		kfree(u);
-		return ERR_PTR(ret);
+	if (!u) {
+		ret = -ENOMEM;
+		goto out_quota;
 	}
 
-	u->level = parent ? parent->level + 1 : 1;
+	ret = droid_lkm_misc_ks.proc_alloc_inum(&inum);
+	if (ret)
+		goto out_free;
+
 	u->uns.parent = parent ? &parent->uns : &init_user_ns;
-	u->uns.level = u->level;
+	u->uns.level = parent ? parent->uns.level + 1 : 1;
 	cred = droid_lkm_misc_task_cred(current);
 	u->uns.owner = cred->euid;
 	u->uns.group = cred->egid;
@@ -245,7 +228,6 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 	for (i = 0; i < UCOUNT_RLIMIT_COUNTS; i++)
 		u->uns.rlimit_max[i] = LONG_MAX;
 #endif
-	INIT_LIST_HEAD(&u->link);
 	refcount_set(&u->count, 1);
 	seqcount_init(&u->map_seq);
 	INIT_WORK(&u->work, droid_lkm_userns_free_work);
@@ -270,31 +252,8 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 		goto out_discard;
 	}
 
-	/*
-	 * the limit is checked where the object is published rather than before it is built.
-	 * a check that drops the lock and comes back later cannot hold the count it read, and
-	 * two creators racing past it would both be let in
-	 */
-	{
-		unsigned long flags;
-		bool room;
-
-		spin_lock_irqsave(&droid_lkm_userns_lock, flags);
-		room = droid_lkm_userns_count < DROID_LKM_USERNS_MAX;
-		if (room) {
-			list_add_tail(&u->link, &droid_lkm_userns_list);
-			droid_lkm_userns_count++;
-		}
-		spin_unlock_irqrestore(&droid_lkm_userns_lock, flags);
-
-		if (!room) {
-			ret = -ENOSPC;
-			goto out_discard;
-		}
-	}
-
 	droid_lkm_misc_dbg("userns create %p level=%u inum=%u owner=%u privileged=%u\n", u,
-		u->level, inum, __kuid_val(u->uns.owner), u->privileged);
+		u->uns.level, inum, __kuid_val(u->uns.owner), u->privileged);
 
 	return u;
 
@@ -302,14 +261,12 @@ out_discard:
 	if (got_parent)
 		droid_lkm_userns_put(parent);
 	droid_lkm_misc_ks.proc_free_inum(inum);
+out_free:
 	kfree(u);
+out_quota:
+	atomic_dec(&droid_lkm_userns_count);
 
 	return ERR_PTR(ret);
-}
-
-void droid_lkm_userns_destroy(struct droid_lkm_userns *u)
-{
-	droid_lkm_userns_put(u);
 }
 
 /*
@@ -431,14 +388,7 @@ int droid_lkm_userns_init(void)
 
 unsigned int droid_lkm_userns_live(void)
 {
-	unsigned long flags;
-	unsigned int count;
-
-	spin_lock_irqsave(&droid_lkm_userns_lock, flags);
-	count = droid_lkm_userns_count;
-	spin_unlock_irqrestore(&droid_lkm_userns_lock, flags);
-
-	return count;
+	return atomic_read(&droid_lkm_userns_count);
 }
 
 /*
@@ -447,8 +397,7 @@ unsigned int droid_lkm_userns_live(void)
  * kind registration and nothing gives it back, so a normal load has delete_module() stop
  * before this runs
  *
- * the objects are not freed here: droid_lkm_userns_put() unlinks one before scheduling the
- * work that frees it, so a free here would race droid_lkm_userns_free_work() over it
+ * Final put schedules RCU work and owns destruction.
  */
 void droid_lkm_userns_exit(void)
 {

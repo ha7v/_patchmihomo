@@ -313,7 +313,7 @@ droid_lkm_userns_seccap_eval(const struct cred *cred, struct user_namespace *ns,
 			return -EPERM;
 		}
 
-		if (targ_u->level <= (cred_u ? cred_u->level : 0))
+		if (targ_u->uns.level <= (cred_u ? cred_u->uns.level : 0))
 			return -EPERM;
 
 		if (targ_u->uns.parent == (cred_u ? &cred_u->uns : droid_lkm_userns_init_uns)) {

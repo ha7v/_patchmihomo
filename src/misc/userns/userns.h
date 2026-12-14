@@ -7,7 +7,6 @@
 #define DROID_LKM_MISC_USERNS_H
 
 #include <linux/types.h>
-#include <linux/list.h>
 #include <linux/uidgid.h>
 #include <linux/ns_common.h>
 #include <linux/user_namespace.h>
@@ -42,11 +41,9 @@ struct user_namespace *droid_lkm_userns_mntns_owner(struct mnt_namespace *mnt_ns
 struct droid_lkm_userns {
 	struct user_namespace uns;
 	seqcount_t map_seq;
-	struct list_head link;
 	refcount_t count;
 	struct rcu_head rcu;
 	struct work_struct work;
-	unsigned int level;
 	/* the creator held CAP_SETUID and CAP_SETGID over the initial namespace */
 	bool privileged;
 	/* a map was written through the proc file; the default map is not a write */
@@ -93,7 +90,6 @@ void droid_lkm_userns_proc_exit(void);
 void droid_lkm_userns_selftest_run(void);
 
 struct droid_lkm_userns *droid_lkm_userns_create(struct droid_lkm_userns *parent);
-void droid_lkm_userns_destroy(struct droid_lkm_userns *u);
 struct droid_lkm_userns *droid_lkm_userns_get(struct droid_lkm_userns *u);
 void droid_lkm_userns_put(struct droid_lkm_userns *u);
 
