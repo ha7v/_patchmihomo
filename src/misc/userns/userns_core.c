@@ -178,7 +178,7 @@ static bool droid_lkm_userns_creator_privileged(const struct droid_lkm_userns *p
 static __nocfi noinline bool droid_lkm_userns_is_chrooted(void)
 {
 	if (!droid_lkm_misc_ks.current_chrooted)
-		return false;
+		return true;
 	return droid_lkm_misc_ks.current_chrooted();
 }
 
@@ -191,7 +191,7 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 	struct droid_lkm_userns *u;
 	const struct cred *cred;
 	unsigned int inum;
-	bool got_parent = false;
+	bool got_parent = false, privileged;
 	int ret, i;
 
 	if (parent && parent->level > 32)
@@ -202,6 +202,11 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 	 * must not create a new user namespace (prevents nested chroot escape).
 	 */
 	if (droid_lkm_userns_is_chrooted())
+		return ERR_PTR(-EPERM);
+
+	/* Both clone and unshare must be able to pin NNP before committing. */
+	privileged = droid_lkm_userns_creator_privileged(parent);
+	if (!privileged && !droid_lkm_misc_task_atomic_flags_ok)
 		return ERR_PTR(-EPERM);
 
 	u = kzalloc(sizeof(*u), GFP_KERNEL);
@@ -256,7 +261,7 @@ __nocfi noinline struct droid_lkm_userns *droid_lkm_userns_create(struct droid_l
 	 * container id 0 mapped to its own host id and nothing else; a creator whose own
 	 * id is the host's root is refused rather than handed a root mapping
 	 */
-	u->privileged = droid_lkm_userns_creator_privileged(parent);
+	u->privileged = privileged;
 	if (u->privileged)
 		droid_lkm_userns_map_identity(u);
 	else if (!droid_lkm_userns_map_confine(u)) {

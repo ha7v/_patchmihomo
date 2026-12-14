@@ -67,8 +67,8 @@ struct user_namespace *droid_lkm_userns_init_uns;
  * so built-in uevent_net_init() skips list_add_tail(&ue_sk->list, ...) when
  * net->user_ns != &init_user_ns.  During reverse-order cleanup_net(), our
  * module pernet_ops.exit runs BEFORE uevent_net_exit().  Swapping net->user_ns
- * to &droid_lkm_userns_dead_uns (immortal static storage, != &init_user_ns,
- * not in droid_lkm_userns_list) keeps net->user_ns != &init_user_ns invariant
+ * to &droid_lkm_userns_dead_uns (immortal static storage) keeps the invariant
+ * net->user_ns != &init_user_ns
  * across uevent_net_exit() while dropping the fake userns ref with zero UAF.
  */
 static struct user_namespace droid_lkm_userns_dead_uns;
@@ -230,6 +230,19 @@ static void userns_publish_binding(struct userns_binding *binding, void *obj,
 	}
 	ns = (struct ns_common *)((char *)obj + ns_off);
 	field = (struct user_namespace **)((char *)obj + owner_off);
+	if (unlikely(ns->inum < DROID_LKM_PROC_DYNAMIC_FIRST)) {
+		/* A copied owner may already point at the fake namespace. No
+		 * dynamic ID means no release event, so keep that reference safe.
+		 */
+		if (READ_ONCE(*field) == &binding->owner->uns) {
+			droid_lkm_misc_warn("userns: static inum %u, retaining owner\n",
+					    ns->inum);
+			kfree(binding);
+		} else {
+			userns_drop_binding(binding);
+		}
+		return;
+	}
 	binding->id = ns->inum - DROID_LKM_PROC_DYNAMIC_FIRST;
 	spin_lock_irqsave(&userns_bindings_lock, flags);
 	hash_add(userns_bindings, &binding->node, binding->id);
@@ -262,7 +275,7 @@ droid_lkm_userns_ida_wrap(struct ida *ida, unsigned int id)
 	struct userns_binding *binding = NULL;
 
 	if (orig) {
-		if (ida == proc_ids)
+		if (unlikely(ida == proc_ids))
 			binding = userns_take_binding(id);
 		orig(ida, id);
 		userns_drop_binding(binding);
