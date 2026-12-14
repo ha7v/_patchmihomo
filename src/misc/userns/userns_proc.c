@@ -377,7 +377,7 @@ static ssize_t droid_lkm_userns_map_write_internal(struct file *file, const char
 		return -EFAULT;
 	text[count] = 0;
 
-	if (mutex_lock_killable(&droid_lkm_userns_proc_mutex))
+	if (droid_lkm_misc_mutex_lock_killable(&droid_lkm_userns_proc_mutex))
 		return -EINTR;
 
 	/*
@@ -501,7 +501,7 @@ static ssize_t droid_lkm_userns_setgroups_write(struct file *file,
 		return -EFAULT;
 	kbuf[count] = 0;
 
-	if (mutex_lock_killable(&droid_lkm_userns_proc_mutex))
+	if (droid_lkm_misc_mutex_lock_killable(&droid_lkm_userns_proc_mutex))
 		return -EINTR;
 
 	ret = -EPERM;

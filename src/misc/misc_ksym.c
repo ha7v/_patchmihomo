@@ -15,6 +15,23 @@ static unsigned long __nocfi droid_lkm_misc_resolve(const char *name)
 	return droid_lkm_misc_sym(name);
 }
 
+/* Some 5.15 KMIs export only the uninterruptible acquire operations. */
+__nocfi noinline int droid_lkm_misc_down_write_killable(struct rw_semaphore *sem)
+{
+	if (droid_lkm_misc_ks.down_write_killable)
+		return droid_lkm_misc_ks.down_write_killable(sem);
+	down_write(sem);
+	return 0;
+}
+
+__nocfi noinline int droid_lkm_misc_mutex_lock_killable(struct mutex *lock)
+{
+	if (droid_lkm_misc_ks.mutex_lock_killable)
+		return droid_lkm_misc_ks.mutex_lock_killable(lock);
+	mutex_lock(lock);
+	return 0;
+}
+
 #define DROID_LKM_MISC_THUNK(_field, _name, _type)                                    \
 	do {                                                                          \
 		droid_lkm_misc_ks._field = (_type)droid_lkm_misc_resolve(_name);       \
@@ -49,6 +66,10 @@ int droid_lkm_misc_ksym_init(void)
 		typeof(droid_lkm_misc_ks.register_pernet_subsys));
 	DROID_LKM_MISC_THUNK_OPT(unregister_pernet_subsys, "unregister_pernet_subsys",
 		typeof(droid_lkm_misc_ks.unregister_pernet_subsys));
+	DROID_LKM_MISC_THUNK_OPT(down_write_killable, "down_write_killable",
+		typeof(droid_lkm_misc_ks.down_write_killable));
+	DROID_LKM_MISC_THUNK_OPT(mutex_lock_killable, "mutex_lock_killable",
+		typeof(droid_lkm_misc_ks.mutex_lock_killable));
 
 	DROID_LKM_MISC_THUNK(proc_alloc_inum, "proc_alloc_inum",
 		typeof(droid_lkm_misc_ks.proc_alloc_inum));

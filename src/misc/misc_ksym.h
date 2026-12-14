@@ -13,6 +13,8 @@
 #include <linux/key.h>
 #include <linux/proc_ns.h>
 #include <linux/nsproxy.h>
+#include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/netfilter/x_tables.h>
 #include <linux/netfilter_ipv6.h>
 #include <net/net_namespace.h>
@@ -60,6 +62,8 @@ struct droid_lkm_misc_ksym {
 	typeof(&current_chrooted)		current_chrooted;
 	typeof(&register_pernet_subsys)		register_pernet_subsys;
 	typeof(&unregister_pernet_subsys)	unregister_pernet_subsys;
+	typeof(&down_write_killable)	down_write_killable;
+	typeof(&mutex_lock_killable)	mutex_lock_killable;
 
 	/* the single capability decision function, resolved for the trace only */
 	int (*cap_capable)(const struct cred *cred, struct user_namespace *targ_ns,
@@ -82,6 +86,8 @@ struct droid_lkm_misc_ksym {
 
 extern struct droid_lkm_misc_ksym droid_lkm_misc_ks;
 
+int droid_lkm_misc_down_write_killable(struct rw_semaphore *sem);
+int droid_lkm_misc_mutex_lock_killable(struct mutex *lock);
 int droid_lkm_misc_ksym_init(void);
 void droid_lkm_misc_ksym_probe(void);
 

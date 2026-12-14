@@ -165,7 +165,7 @@ static __nocfi noinline struct dentry *droid_lkm_devtmpfs_public_mount(struct fi
 	/* one instance for the whole system, the internal superblock */
 	s = droid_lkm_devtmpfs_mnt->mnt_sb;
 	atomic_inc(&s->s_active);
-	if (down_write_killable(&s->s_umount)) {
+	if (droid_lkm_misc_down_write_killable(&s->s_umount)) {
 		droid_lkm_misc_warn("devtmpfs: mount interrupted waiting for s_umount\n");
 		atomic_dec(&s->s_active);
 		mutex_unlock(&droid_lkm_devtmpfs_lock);
