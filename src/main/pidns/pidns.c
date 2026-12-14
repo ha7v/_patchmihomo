@@ -103,6 +103,16 @@ static LIST_HEAD(droid_lkm_pidns_list);
 static DEFINE_SPINLOCK(droid_lkm_pidns_lock);
 static atomic_t droid_lkm_pidns_count = ATOMIC_INIT(0);
 
+unsigned int droid_lkm_pidns_tracked(void)
+{
+	return atomic_read(&droid_lkm_pidns_count);
+}
+
+unsigned int droid_lkm_pidns_object_bytes(void)
+{
+	return droid_lkm_pidns_size() + sizeof(struct droid_lkm_pidns_entry);
+}
+
 static struct task_struct *droid_lkm_reaper_task;
 
 static LIST_HEAD(droid_lkm_zap_list);
@@ -225,6 +235,8 @@ droid_lkm_pidns_create_for(struct pid_namespace *parent,
 	level = droid_lkm_pidns_level(parent) + 1;
 	if (level > MAX_PID_NS_LEVEL)
 		return ERR_PTR(-ENOSPC);
+	if (droid_lkm_pidns_tracked() >= DROID_LKM_PIDNS_MAX)
+		return ERR_PTR(-ENOSPC);
 
 	ns = kmem_cache_zalloc(droid_lkm_pidns_cachep, GFP_KERNEL);
 	if (!ns)
@@ -268,6 +280,13 @@ droid_lkm_pidns_create_for(struct pid_namespace *parent,
 	INIT_LIST_HEAD(&e->zap_node);
 
 	spin_lock_irq(&droid_lkm_pidns_lock);
+	/* Serialize admission with publication, including concurrent creators. */
+	if (droid_lkm_pidns_tracked() >= DROID_LKM_PIDNS_MAX) {
+		spin_unlock_irq(&droid_lkm_pidns_lock);
+		kfree(e);
+		err = -ENOSPC;
+		goto out_inum;
+	}
 	list_add_tail(&e->node, &droid_lkm_pidns_list);
 	atomic_inc(&droid_lkm_pidns_count);
 	spin_unlock_irq(&droid_lkm_pidns_lock);
@@ -361,9 +380,29 @@ void droid_lkm_pidns_put(struct pid_namespace *ns)
 		return;
 	}
 #endif
-	if (ns && ns != droid_lkm_ks.init_pid_ns &&
-	    !refcount_dec_not_one(droid_lkm_pidns_refcount(ns)))
-		droid_lkm_dbg("pidns %p refcount one not dropped\n", ns);
+	/*
+	 * nsfs and zap references sit above the registry's permanent floor.
+	 * With CONFIG_PID_NS=n neither nsproxy nor struct pid pins the ns.
+	 * A pidfd can outlive free_pid()'s IDR removal and an RCU grace period:
+	 * final put_pid() still needs ns->pid_cachep. Children borrow parent too.
+	 */
+	if (ns && ns != droid_lkm_ks.init_pid_ns)
+		refcount_dec_not_one(droid_lkm_pidns_refcount(ns));
+}
+
+/* Only for creation failures before the first nsproxy store. */
+__nocfi noinline void droid_lkm_pidns_discard(struct pid_namespace *ns)
+{
+	if (!ns || ns == droid_lkm_ks.init_pid_ns)
+		return;
+	if (droid_lkm_pid_use_native) {
+		droid_lkm_pidns_put(ns);
+		return;
+	}
+	droid_lkm_pidns_untrack(ns);
+	droid_lkm_ks.proc_free_inum(droid_lkm_pidns_ns(ns)->inum);
+	idr_destroy(droid_lkm_pidns_idr(ns));
+	kmem_cache_free(droid_lkm_pidns_cachep, ns);
 }
 
 /*
