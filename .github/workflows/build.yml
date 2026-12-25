@@ -1,0 +1,44 @@
+name: Android 15 GKI 6.6 modules
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android15-6.6-20260313
+      options: --privileged
+    env:
+      VER: android15-6.6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build all three modules
+        run: |
+          make -j2 all > build.log 2>&1 || { cat build.log; exit 1; }
+          cat build.log
+
+      - name: Reject warnings and errors
+        run: |
+          if grep -nE -i 'error:|warning:' build.log; then
+            exit 1
+          else
+            test "$?" -eq 1
+          fi
+
+      - name: Audit UND symbols against OP13 and DDK vmlinux
+        run: make check-kmi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droidspaces-lkm-${{ env.VER }}
+          path: out/${{ env.VER }}/*.ko
+          if-no-files-found: error

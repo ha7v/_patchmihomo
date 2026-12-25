@@ -1,0 +1,18 @@
+/upstream_ref/
+/.gpt-swarm/
+/out/
+/build.log
+
+# Kbuild (including direct M=<repo> builds)
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+.*.d
+.tmp_versions/
+Module.symvers
+modules.order
+
+__pycache__/
+*.py[cod]
