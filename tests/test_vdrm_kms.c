@@ -20,14 +20,14 @@
 #include <drm/drm_mode.h>
 #include <linux/dma-buf.h>
 
-#include "../droid_vdrm/droid_vdrm.h"
+#include "../mirage_vdrm/mirage_vdrm.h"
 
 #define WIDTH 1920
 #define HEIGHT 1080
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define IOCTL(fd, cmd, arg) checked_ioctl(fd, cmd, arg, #cmd)
 
-_Static_assert(sizeof(struct droid_vdrm_acquire_fb) == 32, "capture ABI");
+_Static_assert(sizeof(struct mirage_vdrm_acquire_fb) == 32, "capture ABI");
 
 struct output {
 	uint32_t crtc, connector;
@@ -77,8 +77,8 @@ static int open_card(int *client)
 		fd = openat(dirfd(dir), entry->d_name, O_RDWR | O_CLOEXEC);
 		if (fd < 0)
 			continue;
-		if (!ioctl(fd, DRM_IOCTL_VERSION, &version) && !strcmp(name, "droid_vdrm")) {
-			printf("Found droid_vdrm on /dev/dri/%s\n", entry->d_name);
+		if (!ioctl(fd, DRM_IOCTL_VERSION, &version) && !strcmp(name, "mirage_vdrm")) {
+			printf("Found mirage_vdrm on /dev/dri/%s\n", entry->d_name);
 			if (IOCTL(fd, DRM_IOCTL_SET_MASTER, NULL) == 0) {
 				/* A second open, not dup(): an independent non-master file. */
 				*client = openat(dirfd(dir), entry->d_name, O_RDWR | O_CLOEXEC);
@@ -92,7 +92,7 @@ static int open_card(int *client)
 	}
 	closedir(dir);
 	if (fd < 0)
-		return fail("No accessible droid_vdrm card in /dev/dri");
+		return fail("No accessible mirage_vdrm card in /dev/dri");
 	return fd;
 }
 
@@ -258,7 +258,7 @@ static int set_mode(int fd, const struct output *out, uint32_t fb,
 
 static int check_capture(int owner, int client, const struct buffer *b, uint64_t *seq)
 {
-	struct droid_vdrm_acquire_fb frame = { 0 };
+	struct mirage_vdrm_acquire_fb frame = { 0 };
 	struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
 	struct stat a, c;
 	int dma = prime_fd(owner, b->dumb.handle);
@@ -267,7 +267,7 @@ static int check_capture(int owner, int client, const struct buffer *b, uint64_t
 
 	if (dma < 0)
 		return -1;
-	if (IOCTL(client, DRM_IOCTL_DROID_VDRM_ACQUIRE_FB, &frame) < 0) {
+	if (IOCTL(client, DRM_IOCTL_MIRAGE_VDRM_ACQUIRE_FB, &frame) < 0) {
 		close(dma);
 		return -1;
 	}
@@ -358,7 +358,7 @@ int main(void)
 {
 	struct output out = { 0 };
 	struct buffer a = { .blue = 0x55 }, b = { .blue = 0xaa };
-	struct droid_vdrm_acquire_fb frame;
+	struct mirage_vdrm_acquire_fb frame;
 	uint64_t seq = 0;
 	uint32_t flip_seq;
 	bool active = false, passed = false;
@@ -385,7 +385,7 @@ done:
 	if (active && set_mode(kms, &out, 0, NULL) < 0)
 		passed = false;
 	if (passed) {
-		if (!ioctl(client, DRM_IOCTL_DROID_VDRM_ACQUIRE_FB, &frame)) {
+		if (!ioctl(client, DRM_IOCTL_MIRAGE_VDRM_ACQUIRE_FB, &frame)) {
 			close(frame.fd);
 			fail("Disabled output still returned a frame");
 			passed = false;

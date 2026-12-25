@@ -24,7 +24,7 @@
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
-#include "droid_vdrm.h"
+#include "mirage_vdrm.h"
 
 #define VDRM_MIN_SIZE 64
 #define VDRM_MAX_SIZE 8192
@@ -43,7 +43,7 @@ MODULE_PARM_DESC(refresh, "Preferred mode refresh rate in Hz");
 
 struct vdrm_frame {
 	struct dma_buf *buf;
-	struct droid_vdrm_acquire_fb info;
+	struct mirage_vdrm_acquire_fb info;
 };
 
 struct vdrm_device {
@@ -392,7 +392,7 @@ static void vdrm_pipe_update(struct drm_simple_display_pipe *pipe,
 	old = dst->buf;
 	dst->buf = to_bo(fb->obj[0])->buf;
 	get_dma_buf(dst->buf);
-	dst->info = (struct droid_vdrm_acquire_fb) {
+	dst->info = (struct mirage_vdrm_acquire_fb) {
 		.width = drm_rect_width(&ps->dst),
 		.height = drm_rect_height(&ps->dst),
 		.pitch = fb->pitches[0],
@@ -455,7 +455,7 @@ static const struct drm_mode_config_helper_funcs vdrm_mode_helpers = {
 static int vdrm_acquire_fb(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct vdrm_device *v = container_of(drm, struct vdrm_device, drm);
-	struct droid_vdrm_acquire_fb *out = data;
+	struct mirage_vdrm_acquire_fb *out = data;
 	struct dma_buf *buf;
 	int fd;
 
@@ -479,7 +479,7 @@ static int vdrm_acquire_fb(struct drm_device *drm, void *data, struct drm_file *
 }
 
 static const struct drm_ioctl_desc vdrm_ioctls[] = {
-	DRM_IOCTL_DEF_DRV(DROID_VDRM_ACQUIRE_FB, vdrm_acquire_fb, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MIRAGE_VDRM_ACQUIRE_FB, vdrm_acquire_fb, DRM_RENDER_ALLOW),
 };
 
 DEFINE_DRM_GEM_FOPS(vdrm_fops);
@@ -491,8 +491,8 @@ static const struct drm_driver vdrm_driver = {
 	.num_ioctls = ARRAY_SIZE(vdrm_ioctls),
 	.dumb_create = vdrm_dumb_create,
 	.gem_prime_import = vdrm_prime_import,
-	.name = "droid_vdrm",
-	.desc = "Droidspaces virtual KMS display",
+	.name = "mirage_vdrm",
+	.desc = "Mirage virtual KMS display",
 	.date = "20261225",
 	.major = 1,
 };
@@ -598,6 +598,6 @@ static void __exit vdrm_exit(void)
 
 module_init(vdrm_init);
 module_exit(vdrm_exit);
-MODULE_DESCRIPTION("Droidspaces virtual atomic KMS display with PRIME scanout");
+MODULE_DESCRIPTION("Mirage virtual atomic KMS display with PRIME scanout");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS(DMA_BUF);

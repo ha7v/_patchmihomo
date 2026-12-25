@@ -1,4 +1,4 @@
-name: Android 15 GKI 6.6 modules
+name: mirage-kmod · Android 15 / GKI 6.6
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
       - name: Test KMI audit
         run: python3 -m unittest
 
-      - name: Build snd-aloop, v4l2loopback, droid_gpu_stats and droid_vdrm
+      - name: Build snd-aloop, v4l2loopback, mirage_gpu_stats and mirage_vdrm
         run: |
           make -j2 all > build.log 2>&1 || { cat build.log; exit 1; }
           cat build.log
@@ -42,6 +42,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: droidspaces-lkm-${{ env.VER }}
+          name: mirage-kmod-${{ env.VER }}
           path: out/${{ env.VER }}/*.ko
           if-no-files-found: error

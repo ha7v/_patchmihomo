@@ -13,7 +13,7 @@
 #include <linux/spinlock.h>
 #include <trace/events/gpu_mem.h>
 
-#define PROC_NAME "droid_gpu_stats"
+#define PROC_NAME "mirage_gpu_stats"
 #define MAX_SAMPLES 1024
 
 struct gpu_sample {

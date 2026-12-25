@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
-#ifndef DROID_VDRM_H
-#define DROID_VDRM_H
+#ifndef MIRAGE_VDRM_H
+#define MIRAGE_VDRM_H
 
 #include <drm/drm.h>
 
 /* Output only. One linear RGB plane; pitch and offset are in bytes. */
-struct droid_vdrm_acquire_fb {
+struct mirage_vdrm_acquire_fb {
 	__s32 fd;
 	__u32 width;
 	__u32 height;
@@ -15,9 +15,9 @@ struct droid_vdrm_acquire_fb {
 	__u64 seq;	/* vblank sequence at which this frame became visible */
 };
 
-#define DRM_DROID_VDRM_ACQUIRE_FB 0x00
-#define DRM_IOCTL_DROID_VDRM_ACQUIRE_FB \
-	DRM_IOR(DRM_COMMAND_BASE + DRM_DROID_VDRM_ACQUIRE_FB, \
-		struct droid_vdrm_acquire_fb)
+#define DRM_MIRAGE_VDRM_ACQUIRE_FB 0x00
+#define DRM_IOCTL_MIRAGE_VDRM_ACQUIRE_FB \
+	DRM_IOR(DRM_COMMAND_BASE + DRM_MIRAGE_VDRM_ACQUIRE_FB, \
+		struct mirage_vdrm_acquire_fb)
 
 #endif
