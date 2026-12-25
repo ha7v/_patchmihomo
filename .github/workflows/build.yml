@@ -21,7 +21,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build all three modules
+      - name: Test KMI audit
+        run: python3 -m unittest
+
+      - name: Build snd-aloop, v4l2loopback, droid_gpu_stats and droid_vdrm
         run: |
           make -j2 all > build.log 2>&1 || { cat build.log; exit 1; }
           cat build.log
@@ -34,7 +37,7 @@ jobs:
             test "$?" -eq 1
           fi
 
-      - name: Audit UND symbols against OP13 and DDK vmlinux
+      - name: Audit all four modules against OP13 and DDK vmlinux
         run: make check-kmi
 
       - uses: actions/upload-artifact@v4

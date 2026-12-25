@@ -16,7 +16,7 @@ endif
 
 ROOT := $(realpath $(dir $(lastword $(MAKEFILE_LIST))))
 OUT := $(ROOT)/out/$(VER)
-MODULES := snd-aloop v4l2loopback droid_gpu_stats
+MODULES := snd-aloop v4l2loopback droid_gpu_stats droid_vdrm
 KBUILD_ARGS := M="$(ROOT)" ARCH="$(ARCH)" LLVM="$(LLVM)"
 
 .PHONY: all check-kdir check-kmi clean
